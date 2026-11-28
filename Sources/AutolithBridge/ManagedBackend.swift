@@ -16,6 +16,11 @@ final class ManagedBackend {
     /// False when AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET and _TOKEN_FILE name an explicit endpoint.
     let usesWorld: Bool
     private let environment: [String: String]
+    private let launchLock = NSLock()
+    private var lastLaunch = -TimeInterval.infinity
+    /// A world that stops later, for example for an update, is started again by the next request,
+    /// at most once per interval.
+    static let relaunchInterval: TimeInterval = 15
 
     init(environment: [String: String]) throws {
         self.environment = environment
@@ -38,6 +43,9 @@ final class ManagedBackend {
             try Self.ensureToken(at: URL(fileURLWithPath: tokenPath))
         }
         backend = try BackendPool(socketPath: socketPath, tokenPath: tokenPath)
+        if usesWorld {
+            backend.startUnavailableWorld = { [unowned self] context in try self.relaunchWorld(context: context) }
+        }
     }
 
     /// `<state-root>/management/repl.sock` and `<config-root>/management-repl.token`,
@@ -86,7 +94,7 @@ final class ManagedBackend {
         // and protocol failures are reported as they are, without a launch.
         do { try ready(backend, context); return }
         catch is ManagementUnavailable { try context.check() }
-        try startWorld(context: context)
+        try relaunchWorld(context: context)
         while true {
             try context.check()
             do { try ready(backend, context); return }
@@ -101,6 +109,18 @@ final class ManagedBackend {
 
     /// Grace for the launcher after SIGTERM before it is killed.
     static let launcherTerminationGrace: TimeInterval = 2
+
+    /// Runs `autolith start` unless it ran within `relaunchInterval`; callers then wait for the socket.
+    private func relaunchWorld(context: BackendRequestContext) throws {
+        launchLock.lock()
+        let now = ProcessInfo.processInfo.systemUptime
+        let due = now - lastLaunch >= Self.relaunchInterval
+        if due { lastLaunch = now }
+        launchLock.unlock()
+        guard due else { return }
+        fputs("The Autolith world server is not running; starting it.\n", stderr)
+        try startWorld(context: context)
+    }
 
     /// Runs `autolith start`, which launches the world in the background and exits. The world
     /// runs in its own session with output in Autolith's startup log, so signals to the bridge's

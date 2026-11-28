@@ -19,6 +19,9 @@ final class BackendPool: @unchecked Sendable {
     private let template: String
     private var listSnapshot: (data: Data, expires: TimeInterval)?
     private let projections = TranscriptProjectionCache()
+    /// Starts the world when a request finds it not running. Set once before serving requests.
+    /// It runs with the connection slot held; requests then retry until the world answers.
+    var startUnavailableWorld: ((BackendRequestContext) throws -> Void)?
 
     init(socketPath: String, tokenPath: String) throws {
         connection = ManagementRPC(socketPath: socketPath, tokenPath: tokenPath)
@@ -147,8 +150,24 @@ final class BackendPool: @unchecked Sendable {
     private func withConnection<T>(context: BackendRequestContext, operation: (ManagementRPC) throws -> T) throws -> T {
         try acquire(slot, context: context)
         defer { slot.signal() }
-        return try operation(connection)
+        do { return try operation(connection) }
+        catch is ManagementUnavailable {
+            // Nothing was sent: the socket was absent or refused the connection.
+            guard let startUnavailableWorld else { throw BridgeError.invalid("The Autolith world server is not running.") }
+            try startUnavailableWorld(context)
+            while true {
+                do { return try operation(connection) }
+                catch is ManagementUnavailable {
+                    guard context.remaining > Self.startPollInterval else {
+                        throw BridgeError.invalid("The Autolith world server is starting. Try again shortly.")
+                    }
+                    Thread.sleep(forTimeInterval: Self.startPollInterval)
+                }
+            }
+        }
     }
+
+    private static let startPollInterval: TimeInterval = 0.2
 
     private func acquire(_ slot: DispatchSemaphore, context: BackendRequestContext) throws {
         let interval = PerformanceInterval(.backendWait)

@@ -170,4 +170,37 @@ final class BackendPoolTests: XCTestCase {
             XCTAssertThrowsError(try pool.call(JSONSerialization.data(withJSONObject: ["operation": operation])))
         }
     }
+
+    func testStartsAStoppedWorldAndRetriesTheRequest() throws {
+        let server = try ManagementTestServer()
+        defer { server.stop() }
+        server.serve { socket in
+            try server.authenticate(socket)
+            XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "tell")
+            try server.reply(socket, ["ok": true])
+        }
+        // The world is stopped: its socket is gone until the start hook brings it back.
+        let parked = server.path + ".parked"
+        XCTAssertEqual(rename(server.path, parked), 0)
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
+        var starts = 0
+        pool.startUnavailableWorld = { _ in
+            starts += 1
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { _ = rename(parked, server.path) }
+        }
+        let reply = try pool.call(Data(#"{"operation":"tell","id":"s","message":"hello"}"#.utf8),
+                                  deadline: .now() + 5)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: reply) as? [String: Bool], ["ok": true])
+        XCTAssertEqual(starts, 1)
+    }
+
+    func testReportsAStoppedWorldWithoutAStartHook() throws {
+        let server = try ManagementTestServer()
+        defer { server.stop() }
+        XCTAssertEqual(unlink(server.path), 0)
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
+        XCTAssertThrowsError(try pool.call(Data(#"{"operation":"catalog"}"#.utf8))) { error in
+            XCTAssertEqual(error.localizedDescription, "The Autolith world server is not running.")
+        }
+    }
 }

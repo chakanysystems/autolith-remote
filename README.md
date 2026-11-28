@@ -66,6 +66,8 @@ Follow the [quick start](#quick-start) for pairing. When copying a SwiftPM build
 
 At startup, the bridge checks the management REPL. If the socket is absent or refuses connections, it runs `autolith start` once and waits up to 30 seconds for an authenticated connection before opening the HTTP listener. Authentication and protocol failures are reported without starting a world. The world runs in its own session, so the bridge never stops it: Ctrl-C, SIGTERM, or SIGHUP stops only the bridge, and sessions keep running. Restarting the bridge reconnects to the same sessions.
 
+If the world stops later, for example after `autolith update`, the next request finds the socket absent or refused, runs `autolith start` again (at most once every 15 seconds), and retries once the world answers. A world restarted by `(update)` is picked up on the next request.
+
 Run `tailscale serve --bg http://127.0.0.1:4318`. Keep the existing HTTPS address and companion token in the phone app.
 
 ### Use an explicit management REPL
