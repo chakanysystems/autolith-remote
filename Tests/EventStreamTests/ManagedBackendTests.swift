@@ -5,10 +5,11 @@ import Darwin
 #else
 import Glibc
 #endif
+import BridgeCore
 @testable import AutolithBridge
 
 final class ManagedBackendTests: XCTestCase {
-    private enum FixtureError: Error { case notReady }
+    private static let unavailable = ManagementUnavailable(errorDescription: "fixture: no world")
 
     private func directory() throws -> URL {
         #if canImport(Darwin)
@@ -24,11 +25,12 @@ final class ManagedBackendTests: XCTestCase {
     }
 
     /// A world-mode environment rooted in `directory`, with a fake `autolith` that records its arguments.
-    private func worldEnvironment(in directory: URL, exitStatus: Int = 0) throws -> [String: String] {
+    private func worldEnvironment(in directory: URL, exitStatus: Int = 0, body: String = "") throws -> [String: String] {
         let executable = directory.appendingPathComponent("autolith")
         let script = """
         #!\(try fixtureShellPath())
         printf 'arg=%s\\n' "$@" >> "$FIXTURE_DIRECTORY/launch"
+        \(body)
         exit \(exitStatus)
         """
         try script.write(to: executable, atomically: true, encoding: .utf8)
@@ -75,6 +77,17 @@ final class ManagedBackendTests: XCTestCase {
         XCTAssertEqual(launches(in: directory), [], "configuration must not start the world")
     }
 
+    func testKeepsTheModeOfAnExistingConfigDirectory() throws {
+        let directory = try directory()
+        let config = directory.appendingPathComponent("c/autolith")
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let managed = try ManagedBackend(environment: worldEnvironment(in: directory))
+        let attributes = try FileManager.default.attributesOfItem(atPath: config.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o755)
+        let token = try FileManager.default.attributesOfItem(atPath: managed.tokenPath)
+        XCTAssertEqual((token[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+
     func testRejectsHalfConfiguredExternalEndpoint() throws {
         for key in ["AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET", "AUTOLITH_MANAGEMENT_REPL_TOKEN_FILE"] {
             XCTAssertThrowsError(try ManagedBackend(environment: [key: "/tmp/unused"]))
@@ -118,15 +131,65 @@ final class ManagedBackendTests: XCTestCase {
         var attempts = 0
         try managed.start(timeout: 5) { _, _ in
             attempts += 1
-            guard attempts >= 3 else { throw FixtureError.notReady }
+            guard attempts >= 3 else { throw Self.unavailable }
         }
+        XCTAssertEqual(launches(in: directory), ["arg=start"])
+    }
+
+    func testDoesNotStartWorldWhenTheEndpointRejectsAuthentication() throws {
+        let directory = try directory()
+        let managed = try ManagedBackend(environment: worldEnvironment(in: directory))
+        XCTAssertThrowsError(try managed.start(timeout: 3) { _, _ in
+            throw BridgeError.invalid("Management authentication failed.")
+        }) { error in
+            XCTAssertEqual(error.localizedDescription, "Management authentication failed.")
+        }
+        XCTAssertEqual(launches(in: directory), [])
+    }
+
+    func testStartsWorldWhenTheSocketIsAbsent() throws {
+        let directory = try directory()
+        let managed = try ManagedBackend(environment: worldEnvironment(in: directory))
+        XCTAssertThrowsError(try managed.start(timeout: 0.5))
+        XCTAssertEqual(launches(in: directory), ["arg=start"])
+    }
+
+    func testStartsWorldWhenTheSocketRefusesConnections() throws {
+        let directory = try directory()
+        let managed = try ManagedBackend(environment: worldEnvironment(in: directory))
+        // A bound socket nobody listens on refuses connections, like one left by a dead world.
+        try FileManager.default.createDirectory(at: URL(fileURLWithPath: managed.socketPath).deletingLastPathComponent(),
+                                                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        #if canImport(Darwin)
+        let socket = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #else
+        let socket = Glibc.socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+        #endif
+        XCTAssertGreaterThanOrEqual(socket, 0)
+        defer { close(socket) }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(managed.socketPath.utf8) + [0]
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { address in
+                #if canImport(Darwin)
+                Darwin.bind(socket, address, socklen_t(MemoryLayout<sockaddr_un>.size))
+                #else
+                Glibc.bind(socket, address, socklen_t(MemoryLayout<sockaddr_un>.size))
+                #endif
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        chmod(managed.socketPath, 0o600)
+        XCTAssertThrowsError(try managed.start(timeout: 0.5))
         XCTAssertEqual(launches(in: directory), ["arg=start"])
     }
 
     func testReportsFailedAutolithStart() throws {
         let directory = try directory()
         let managed = try ManagedBackend(environment: worldEnvironment(in: directory, exitStatus: 3))
-        XCTAssertThrowsError(try managed.start(timeout: 3) { _, _ in throw FixtureError.notReady })
+        XCTAssertThrowsError(try managed.start(timeout: 3) { _, _ in throw Self.unavailable })
         XCTAssertEqual(launches(in: directory), ["arg=start"])
     }
 
@@ -134,8 +197,18 @@ final class ManagedBackendTests: XCTestCase {
         let directory = try directory()
         let managed = try ManagedBackend(environment: worldEnvironment(in: directory))
         let began = Date()
-        XCTAssertThrowsError(try managed.start(timeout: 0.5) { _, _ in throw FixtureError.notReady })
+        XCTAssertThrowsError(try managed.start(timeout: 0.5) { _, _ in throw Self.unavailable })
         XCTAssertLessThan(Date().timeIntervalSince(began), 3)
+        XCTAssertEqual(launches(in: directory), ["arg=start"])
+    }
+
+    func testKillsALauncherThatIgnoresTerminationAfterTheGrace() throws {
+        let directory = try directory()
+        let body = "trap '' TERM\nwhile :; do sleep 0.1; done"
+        let managed = try ManagedBackend(environment: worldEnvironment(in: directory, body: body))
+        let began = Date()
+        XCTAssertThrowsError(try managed.start(timeout: 0.5) { _, _ in throw Self.unavailable })
+        XCTAssertLessThan(Date().timeIntervalSince(began), 0.5 + ManagedBackend.launcherTerminationGrace + 2)
         XCTAssertEqual(launches(in: directory), ["arg=start"])
     }
 }

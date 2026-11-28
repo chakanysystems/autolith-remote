@@ -58,15 +58,23 @@ final class ManagedBackend {
     }
 
     /// The world reads this token when a client authenticates, so it may be created before the world starts.
+    /// An existing token is only validated. A missing directory is created private; an existing one
+    /// (usually Autolith's own config directory) keeps its permissions.
     private static func ensureToken(at url: URL) throws {
         let directory = url.deletingLastPathComponent()
-        try PrivateFile.createDirectory(at: directory)
-        let descriptor = try PrivateFile.openDirectory(directory)
-        defer { close(descriptor) }
-        try PrivateFile.createRandomToken(directory: descriptor, name: url.lastPathComponent)
-        var bytes = try PrivateFile.readSecret(at: url, maximumBytes: 4096)
-        defer { bytes.resetBytes(in: 0..<bytes.count) }
-        guard !bytes.isEmpty else { throw BridgeError.invalid("The management token is empty.") }
+        var attributes = stat()
+        if lstat(directory.path, &attributes) != 0 {
+            guard errno == ENOENT else { throw BridgeError.invalid("Cannot inspect the Autolith config directory.") }
+            try PrivateFile.createDirectory(at: directory)
+        }
+        if lstat(url.path, &attributes) != 0 {
+            guard errno == ENOENT else { throw BridgeError.invalid("Cannot inspect the management token.") }
+            let descriptor = try PrivateFile.openDirectory(directory, requirePrivate: false)
+            defer { close(descriptor) }
+            try PrivateFile.createRandomToken(directory: descriptor, name: url.lastPathComponent)
+        }
+        var bytes = try ManagementRPC.readToken(url.path)
+        bytes.resetBytes(in: 0..<bytes.count)
     }
 
     func start(timeout: TimeInterval = 30,
@@ -74,8 +82,10 @@ final class ManagedBackend {
                ready: (BackendPool, BackendRequestContext) throws -> Void = { try $0.checkConnection(context: $1) }) throws {
         let context = suppliedContext ?? BackendRequestContext(deadline: .now() + timeout)
         if !usesWorld { try ready(backend, context); return }
+        // Only an absent or refusing socket means no world runs. Authentication
+        // and protocol failures are reported as they are, without a launch.
         do { try ready(backend, context); return }
-        catch { try context.check() }
+        catch is ManagementUnavailable { try context.check() }
         try startWorld(context: context)
         while true {
             try context.check()
@@ -89,7 +99,12 @@ final class ManagedBackend {
         }
     }
 
-    /// Runs `autolith start`, which launches the world in the background and exits.
+    /// Grace for the launcher after SIGTERM before it is killed.
+    static let launcherTerminationGrace: TimeInterval = 2
+
+    /// Runs `autolith start`, which launches the world in the background and exits. The world
+    /// runs in its own session with output in Autolith's startup log, so signals to the bridge's
+    /// terminal never reach it. Only the launcher is ever signalled here.
     private func startWorld(context: BackendRequestContext) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: try Self.executable(in: environment))
@@ -101,7 +116,14 @@ final class ManagedBackend {
         try process.run()
         while process.isRunning {
             do { try context.check() }
-            catch { process.terminate(); process.waitUntilExit(); throw error }
+            catch {
+                process.terminate()
+                let limit = ProcessInfo.processInfo.systemUptime + Self.launcherTerminationGrace
+                while process.isRunning && ProcessInfo.processInfo.systemUptime < limit { Thread.sleep(forTimeInterval: 0.05) }
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                process.waitUntilExit()
+                throw error
+            }
             Thread.sleep(forTimeInterval: 0.05)
         }
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {
