@@ -1,43 +1,93 @@
 import XCTest
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 @testable import AutolithBridge
 
 final class BackendPoolTests: XCTestCase {
-    func testSerializesRequestsOnTheWorldConnection() throws {
+    func testSendsNoSecondRequestWhileTheFirstIsUnanswered() throws {
         let server = try ManagementTestServer()
         defer { server.stop() }
-        let blocked = expectation(description: "world is listing")
-        let listed = expectation(description: "list completed")
-        let sent = expectation(description: "tell completed after list")
-        let release = DispatchSemaphore(value: 0)
+        let blocked = expectation(description: "world is answering the catalog")
+        let done = expectation(description: "both callers finished")
+        done.expectedFulfillmentCount = 2
+        let release = DispatchSemaphore(value: 0), started = DispatchSemaphore(value: 0)
         defer { release.signal() }
-        let order = NSLock()
-        var completed: [String] = []
+        var early = false
         server.serve { socket in
             try server.authenticate(socket)
-            XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "list")
+            XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "catalog")
             blocked.fulfill()
             _ = release.wait(timeout: .now() + 5)
-            try server.reply(socket, ["sessions": []])
+            var pending = pollfd(fd: socket, events: Int16(POLLIN), revents: 0)
+            early = poll(&pending, 1, 0) > 0
+            try server.reply(socket, ["models": [], "completions": []])
             XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "tell")
             try server.reply(socket, ["ok": true])
         }
         let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
         DispatchQueue.global().async {
-            defer { listed.fulfill() }
-            do { _ = try pool.call(Data(#"{"operation":"list"}"#.utf8)); order.lock(); completed.append("list"); order.unlock() }
-            catch { XCTFail("List failed: \(error)") }
+            defer { done.fulfill() }
+            do { _ = try pool.call(Data(#"{"operation":"catalog"}"#.utf8)) } catch { XCTFail("Catalog failed: \(error)") }
         }
         wait(for: [blocked], timeout: 3)
         DispatchQueue.global().async {
-            defer { sent.fulfill() }
-            do { _ = try pool.call(Data(#"{"operation":"tell","id":"s","message":"hello"}"#.utf8)); order.lock(); completed.append("tell"); order.unlock() }
-            catch { XCTFail("Tell failed: \(error)") }
+            defer { done.fulfill() }
+            started.signal()
+            do { _ = try pool.call(Data(#"{"operation":"tell","id":"s","message":"hello"}"#.utf8)) } catch { XCTFail("Tell failed: \(error)") }
         }
+        started.wait()
+        // Give the second caller time to reach the wire if the pool failed to hold it back.
         Thread.sleep(forTimeInterval: 0.2)
         release.signal()
-        wait(for: [listed, sent], timeout: 3)
-        XCTAssertEqual(completed, ["list", "tell"])
+        wait(for: [done], timeout: 3)
+        XCTAssertFalse(early, "the second request was sent before the first reply")
+    }
+
+    func testServesTheListSnapshotWhileTheConnectionIsBusy() throws {
+        let server = try ManagementTestServer()
+        defer { server.stop() }
+        let blocked = expectation(description: "world is answering the catalog")
+        let done = expectation(description: "catalog finished")
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        server.serve { socket in
+            try server.authenticate(socket)
+            XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "list")
+            try server.reply(socket, ["sessions": [["id": "a"]]])
+            XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "catalog")
+            blocked.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            try server.reply(socket, ["models": [], "completions": []])
+        }
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
+        _ = try pool.call(Data(#"{"operation":"list"}"#.utf8))
+        DispatchQueue.global().async {
+            defer { done.fulfill() }
+            do { _ = try pool.call(Data(#"{"operation":"catalog"}"#.utf8)) } catch { XCTFail("Catalog failed: \(error)") }
+        }
+        wait(for: [blocked], timeout: 3)
+        let cached = try JSONSerialization.jsonObject(with: pool.call(Data(#"{"operation":"list"}"#.utf8),
+                                                                     deadline: .now() + 0.5)) as? [String: Any]
+        XCTAssertEqual((cached?["sessions"] as? [[String: String]])?.first?["id"], "a")
+        release.signal()
+        wait(for: [done], timeout: 3)
+    }
+
+    func testRejectsARequestWhoseFormExceedsTheSourceLimitWithoutSending() throws {
+        let server = try ManagementTestServer()
+        defer { server.stop() }
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
+        // Under the JSON request limit, but quotes double twice: once in JSON, once in Lisp.
+        let message = String(repeating: "\"", count: 100_000)
+        XCTAssertThrowsError(try pool.call(JSONSerialization.data(withJSONObject: ["operation": "tell", "id": "s", "message": message]))) { error in
+            XCTAssertTrue(error.localizedDescription.contains("It was not sent."), error.localizedDescription)
+        }
+        var pending = pollfd(fd: server.listener, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&pending, 1, 100), 0, "the bridge must not connect for a rejected request")
     }
 
     func testRoutesJSONWithoutReaderInjectionAndReusesConnection() throws {

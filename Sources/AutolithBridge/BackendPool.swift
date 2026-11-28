@@ -29,8 +29,9 @@ final class BackendPool: @unchecked Sendable {
     }
 
     func checkConnection(context: BackendRequestContext = BackendRequestContext()) throws {
+        let source = try render(["operation": "identity"])
         try withConnection(context: context) { connection in
-            guard try exchange(["operation": "identity"], connection: connection, context: context)["id"] is String else {
+            guard try exchange(source, connection: connection, context: context)["id"] is String else {
                 throw BridgeError.invalid("Management endpoint did not identify an Autolith world.")
             }
         }
@@ -109,21 +110,34 @@ final class BackendPool: @unchecked Sendable {
               Self.operations.contains(operation) else {
             throw BridgeError.invalid("Unsupported management operation.")
         }
+        // A cached list needs no world connection, so it never waits behind a slow request.
+        if operation == "list" {
+            lock.lock(); let cached = listSnapshot; lock.unlock()
+            if let cached, cached.expires > ProcessInfo.processInfo.systemUptime { return cached.data }
+        }
+        // Reject before any side effect: an oversized form is never delivered.
+        let source = try render(object)
         let mutation = !Self.readOnly.contains(operation)
         if mutation { invalidateList() }
         defer { if mutation { invalidateList() } }
         return try withConnection(context: context) { connection in
-            if operation == "list" {
-                lock.lock(); let cached = listSnapshot; lock.unlock()
-                if let cached, cached.expires > ProcessInfo.processInfo.systemUptime { return cached.data }
-            }
-            let response = try exchange(object, connection: connection, context: context)
+            let response = try exchange(source, connection: connection, context: context)
             let data = try JSONSerialization.data(withJSONObject: response)
             if operation == "list", response["error"] == nil {
                 lock.lock(); listSnapshot = (data, ProcessInfo.processInfo.systemUptime + 1); lock.unlock()
             }
             return data
         }
+    }
+
+    /// The request template with the JSON request embedded as a Lisp string.
+    func render(_ request: [String: Any]) throws -> String {
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+        let source = template.replacingOccurrences(of: "__REQUEST_JSON__", with: ManagementForm.quote(json))
+        guard source.utf8.count <= ManagementRPC.sourceLimit else {
+            throw BridgeError.invalid("The request is too large for Autolith's management endpoint (\(source.utf8.count) of \(ManagementRPC.sourceLimit) bytes). It was not sent.")
+        }
+        return source
     }
 
     private func invalidateList() {
@@ -148,11 +162,9 @@ final class BackendPool: @unchecked Sendable {
         }
     }
 
-    private func exchange(_ request: [String: Any], connection: ManagementRPC, context: BackendRequestContext) throws -> [String: Any] {
+    private func exchange(_ source: String, connection: ManagementRPC, context: BackendRequestContext) throws -> [String: Any] {
         let interval = PerformanceInterval(.backendRPC)
         defer { interval.finish() }
-        let json = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
-        let source = template.replacingOccurrences(of: "__REQUEST_JSON__", with: ManagementForm.quote(json))
         let values = try connection.evaluate(source, context: context)
         guard values.count == 1,
               let json = try ManagementForm.parse(Data(values[0].utf8)).string,

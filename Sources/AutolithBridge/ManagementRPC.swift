@@ -117,9 +117,12 @@ final class ManagementRPC {
     deinit { disconnect() }
     private func disconnect() { if descriptor >= 0 { close(descriptor); descriptor = -1 } }
 
+    /// The endpoint's maximum source size, in octets.
+    static let sourceLimit = 262_144
+
     func evaluate(_ source: String, context: BackendRequestContext = BackendRequestContext()) throws -> [String] {
         self.context = context
-        guard source.utf8.count <= 262144 else { throw BridgeError.invalid("Management source exceeds the size limit.") }
+        guard source.utf8.count <= Self.sourceLimit else { throw BridgeError.invalid("Management source exceeds the size limit.") }
         do {
             try context.check()
             let deadline = ProcessInfo.processInfo.systemUptime + min(timeout, context.remaining)
