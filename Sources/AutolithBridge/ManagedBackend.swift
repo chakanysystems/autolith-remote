@@ -1,160 +1,112 @@
 import Foundation
 import BridgeCore
-import CBridgePOSIX
 #if canImport(Darwin)
 import Darwin
 #else
 import Glibc
 #endif
 
-/// Owns only the gateway it launches. Session endpoints and credentials survive restarts.
-/// Call lifecycle methods on one serial queue.
+/// Connects to the management REPL of the Autolith world server. The bridge may run
+/// `autolith start` when no world is reachable, but it never owns or stops the world.
 final class ManagedBackend {
+    static let tokenFileName = "management-repl.token"
     let backend: BackendPool
     let socketPath: String
     let tokenPath: String
-    let ownsGateway: Bool
+    /// False when AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET and _TOKEN_FILE name an explicit endpoint.
+    let usesWorld: Bool
     private let environment: [String: String]
-    private var child: BackendChild?
-    private var lockDescriptor: Int32 = -1
-    var isRunning: Bool { !ownsGateway || child?.isRunning == true }
 
-    init(environment: [String: String], tokenDirectory: URL) throws {
+    init(environment: [String: String]) throws {
         self.environment = environment
         let socket = environment["AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET"]
         let token = environment["AUTOLITH_MANAGEMENT_REPL_TOKEN_FILE"]
         guard (socket == nil) == (token == nil) else {
-            throw BridgeError.invalid("Set both management socket and token paths to use an existing REPL, or unset both to start one automatically.")
+            throw BridgeError.invalid("Set both management socket and token paths to use an explicit REPL, or unset both to use the Autolith world server.")
         }
-        ownsGateway = socket == nil
         if let socket, let token {
             guard socket.hasPrefix("/"), token.hasPrefix("/") else {
                 throw BridgeError.invalid("Management socket and token paths must be absolute.")
             }
-            socketPath = socket; tokenPath = token
+            socketPath = socket; tokenPath = token; usesWorld = false
         } else {
-            let parent = try PrivateFile.openDirectory(tokenDirectory)
-            defer { close(parent) }
-            guard mkdirat(parent, "gateway", 0o700) == 0 || errno == EEXIST else {
-                throw BridgeError.invalid("Cannot create the private gateway directory.")
+            (socketPath, tokenPath) = Self.worldPaths(in: environment)
+            usesWorld = true
+            guard socketPath.utf8.count < 104 else {
+                throw BridgeError.invalid("The world management socket path exceeds the Unix socket limit. Use a shorter XDG_STATE_HOME.")
             }
-            let directory = tokenDirectory.appendingPathComponent("gateway")
-            let descriptor = openat(parent, "gateway", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard descriptor >= 0 else { throw BridgeError.invalid("Invalid gateway directory.") }
-            defer { close(descriptor) }
-            let validated = try PrivateFile.openDirectory(directory)
-            close(validated)
-            // Reserve enough space for the per-session UUID socket names as well.
-            guard directory.path.utf8.count + 42 < 104 else {
-                throw BridgeError.invalid("Use a shorter companion token directory for management sockets.")
-            }
-            socketPath = directory.appendingPathComponent("repl.sock").path
-            tokenPath = directory.appendingPathComponent("token").path
-            let lock = openat(descriptor, "owner.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
-            guard lock >= 0 else { throw BridgeError.invalid("Cannot open gateway ownership lock.") }
-            var attributes = stat()
-            guard fstat(lock, &attributes) == 0, attributes.st_uid == getuid(),
-                  attributes.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
-                  attributes.st_mode & 0o7777 == 0o600, bridge_lock_exclusive(lock) == 0 else {
-                close(lock)
-                throw BridgeError.invalid("Another bridge owns this gateway, or its lock file is not private.")
-            }
-            lockDescriptor = lock
-            do {
-                try PrivateFile.createRandomToken(directory: descriptor)
-                let bytes = try PrivateFile.readSecret(at: URL(fileURLWithPath: tokenPath), maximumBytes: 4096)
-                guard !bytes.isEmpty else { throw BridgeError.invalid("The management token is empty.") }
-            } catch { close(lock); lockDescriptor = -1; throw error }
+            try Self.ensureToken(at: URL(fileURLWithPath: tokenPath))
         }
-        do {
-            backend = try BackendPool(socketPath: socketPath, tokenPath: tokenPath,
-                                      mappingFile: tokenDirectory.appendingPathComponent("management-endpoints.json"))
-        } catch {
-            if lockDescriptor >= 0 { close(lockDescriptor); lockDescriptor = -1 }
-            throw error
+        backend = try BackendPool(socketPath: socketPath, tokenPath: tokenPath)
+    }
+
+    /// `<state-root>/management/repl.sock` and `<config-root>/management-repl.token`,
+    /// following the XDG base directory rules Autolith uses (relative values are ignored).
+    static func worldPaths(in environment: [String: String]) -> (socket: String, token: String) {
+        func root(_ variable: String, _ fallback: String) -> URL {
+            if let value = environment[variable], value.hasPrefix("/") {
+                return URL(fileURLWithPath: value).appendingPathComponent("autolith")
+            }
+            let home = environment["HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
+                ?? FileManager.default.homeDirectoryForCurrentUser.path
+            return URL(fileURLWithPath: home).appendingPathComponent(fallback).appendingPathComponent("autolith")
         }
+        let state = root("XDG_STATE_HOME", ".local/state")
+        let config = root("XDG_CONFIG_HOME", ".config")
+        return (state.appendingPathComponent("management/repl.sock").path,
+                config.appendingPathComponent(tokenFileName).path)
+    }
+
+    /// The world reads this token when a client authenticates, so it may be created before the world starts.
+    private static func ensureToken(at url: URL) throws {
+        let directory = url.deletingLastPathComponent()
+        try PrivateFile.createDirectory(at: directory)
+        let descriptor = try PrivateFile.openDirectory(directory)
+        defer { close(descriptor) }
+        try PrivateFile.createRandomToken(directory: descriptor, name: url.lastPathComponent)
+        var bytes = try PrivateFile.readSecret(at: url, maximumBytes: 4096)
+        defer { bytes.resetBytes(in: 0..<bytes.count) }
+        guard !bytes.isEmpty else { throw BridgeError.invalid("The management token is empty.") }
     }
 
     func start(timeout: TimeInterval = 30,
                context suppliedContext: BackendRequestContext? = nil,
                ready: (BackendPool, BackendRequestContext) throws -> Void = { try $0.checkConnection(context: $1) }) throws {
         let context = suppliedContext ?? BackendRequestContext(deadline: .now() + timeout)
-        if !ownsGateway { try ready(backend, context); return }
-        guard child == nil, lockDescriptor >= 0 else { throw BridgeError.invalid("Gateway has already been started or stopped.") }
-        do {
-            try rejectActiveSocket()
-            var env = environment
-            env["AUTOLITH_SESSION_STYLE"] = "direct"
-            env["AUTOLITH_MANAGEMENT_REPL"] = "on"
-            env["AUTOLITH_MANAGEMENT_REPL_TRANSPORT"] = "unix"
-            env["AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET"] = socketPath
-            env["AUTOLITH_MANAGEMENT_REPL_TOKEN_FILE"] = tokenPath
-            env["AUTOLITH_MANAGEMENT_REPL_TIMEOUT"] = "60"
-            env["AUTOLITH_MANAGEMENT_REPL_MAX_OUTPUT"] = "8388608"
-            env["AUTOLITH_MANAGEMENT_REPL_MAX_FRAME"] = "33554432"
-            // The gateway has no terminal. Its stdin pipe stays open until stop().
-            child = try BackendChild(executable: Self.executable(in: environment),
-                                     arguments: ["--permissions", "ask"], environment: env,
-                                     redirectOutputToStderr: true)
-            while true {
-                try context.check()
-                guard child?.isRunning == true else { throw BridgeError.invalid("Autolith exited before its management REPL became ready. Check the backend diagnostic above.") }
-                do {
-                    try ready(backend, context)
-                    guard child?.isRunning == true else { throw BridgeError.invalid("Autolith exited during startup.") }
-                    return
+        if !usesWorld { try ready(backend, context); return }
+        do { try ready(backend, context); return }
+        catch { try context.check() }
+        try startWorld(context: context)
+        while true {
+            try context.check()
+            do { try ready(backend, context); return }
+            catch {
+                if context.remaining <= 0 {
+                    throw BridgeError.invalid("The Autolith world server did not become ready: \(error.localizedDescription)")
                 }
-                catch {
-                    if context.remaining <= 0 { throw error }
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
+                Thread.sleep(forTimeInterval: 0.1)
             }
-        } catch {
-            stop()
-            throw BridgeError.invalid("Cannot start the managed Autolith REPL: \(error.localizedDescription)")
         }
     }
 
-    func stop() {
-        child?.stopAndWait(); child = nil
-        if lockDescriptor >= 0 { close(lockDescriptor); lockDescriptor = -1 }
-    }
-
-    deinit { stop() }
-
-    private func rejectActiveSocket() throws {
-        var attributes = stat()
-        if lstat(socketPath, &attributes) != 0 {
-            if errno == ENOENT { return }
-            throw BridgeError.invalid("Cannot inspect the gateway socket.")
+    /// Runs `autolith start`, which launches the world in the background and exits.
+    private func startWorld(context: BackendRequestContext) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: try Self.executable(in: environment))
+        process.arguments = ["start"]
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.standardError
+        process.standardError = FileHandle.standardError
+        try process.run()
+        while process.isRunning {
+            do { try context.check() }
+            catch { process.terminate(); process.waitUntilExit(); throw error }
+            Thread.sleep(forTimeInterval: 0.05)
         }
-        guard attributes.st_uid == getuid(), attributes.st_mode & mode_t(S_IFMT) == mode_t(S_IFSOCK) else {
-            throw BridgeError.invalid("The gateway socket path is occupied by an unsafe file.")
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw BridgeError.invalid("`autolith start` failed with status \(process.terminationStatus). Check the diagnostic above.")
         }
-        #if canImport(Darwin)
-        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
-        #else
-        let descriptor = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
-        #endif
-        guard descriptor >= 0 else { throw BridgeError.invalid("Cannot inspect gateway socket state.") }
-        defer { close(descriptor) }
-        guard fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0 else { throw BridgeError.invalid("Cannot configure gateway probe.") }
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        #if canImport(Darwin)
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        #endif
-        let bytes = Array(socketPath.utf8) + [0]
-        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
-        let result = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard result < 0 && errno == ECONNREFUSED else {
-            throw BridgeError.invalid("A gateway is already using this socket. Set both management paths to connect to it explicitly.")
-        }
-        // Autolith validates and removes the stale socket itself during startup.
     }
 
     private static func executable(in environment: [String: String]) throws -> String {
@@ -174,5 +126,4 @@ final class ManagedBackend {
         }
         return path
     }
-
 }

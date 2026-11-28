@@ -22,8 +22,7 @@ let token = credential.value
 fputs("Bridge token file: \(tokenPath)\n", stderr)
 func makeManagedBackend() -> ManagedBackend {
     do {
-        return try ManagedBackend(environment: environment,
-                                  tokenDirectory: URL(fileURLWithPath: tokenPath).deletingLastPathComponent())
+        return try ManagedBackend(environment: environment)
     } catch {
         fputs("Cannot configure management RPC companion: \(error.localizedDescription)\n", stderr)
         exit(69)
@@ -268,16 +267,15 @@ final class Client {
         }
     }
 }
-// Serialize launch, shutdown, and child-exit checks. Child signal dispositions
-// are reset by BackendChild before exec.
-let lifecycle = DispatchQueue(label: "autolith.gateway.lifecycle")
+// Serialize startup and shutdown. The bridge never stops the world server.
+let lifecycle = DispatchQueue(label: "autolith.bridge.lifecycle")
 let startupContext = BackendRequestContext(deadline: .now() + 30)
 let shutdownSignals = [SIGTERM, SIGINT, SIGHUP].map { number -> DispatchSourceSignal in
     signal(number, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
     source.setEventHandler {
         startupContext.cancel()
-        lifecycle.async { managedBackend.stop(); exit(0) }
+        lifecycle.async { exit(0) }
     }
     source.resume()
     return source
@@ -287,16 +285,6 @@ catch {
     fputs("Cannot start management RPC companion: \(error.localizedDescription)\n", stderr)
     exit(69)
 }
-let gatewayMonitor = DispatchSource.makeTimerSource(queue: lifecycle)
-gatewayMonitor.schedule(deadline: .now() + 1, repeating: 1)
-gatewayMonitor.setEventHandler {
-    if !managedBackend.isRunning {
-        fputs("The managed Autolith backend exited. Restart the bridge.\n", stderr)
-        managedBackend.stop()
-        exit(69)
-    }
-}
-gatewayMonitor.resume()
 var admission = ConnectionAdmission()
 var clients: [UUID: Client] = [:]
 do {
@@ -316,7 +304,6 @@ try listener.start(port: port) { connection in
     client.armDeadlines()
 }
 } catch {
-    lifecycle.sync { managedBackend.stop() }
     fputs("Cannot start companion listener: \(error.localizedDescription)\n", stderr)
     exit(69)
 }

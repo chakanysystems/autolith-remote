@@ -4,25 +4,27 @@ A native SwiftUI client for Autolith on your computer, with iPad sidebar navigat
 
 ## Quick start
 
-On the backend host, install Autolith 0.49.0 or newer and configure your provider credentials. Make sure `autolith` is on `PATH`. Install Nix with `nix-command` and `flakes` enabled, and connect the host and your iPhone or iPad to the same Tailscale network.
+On the backend host, install Autolith 0.67.67 or newer (tested with 0.72.0) and configure your provider credentials. Make sure `autolith` is on `PATH`, and connect the host and your iPhone or iPad to the same Tailscale network.
 
-### 1. Install the bridge
+### 1. Build the bridge
 
-Install into your user profile with [`nix profile add`](https://nix.dev/manual/nix/2.30/command-ref/new-cli/nix3-profile-add.html):
+With a Swift toolchain (Xcode or the Command Line Tools on macOS):
 
 ```sh
-nix profile add github:chakanysystems/autolith-remote#autolith-bridge
+swift build -c release
 ```
+
+With Nix, `nix profile add github:chakanysystems/autolith-remote#autolith-bridge` installs the same bridge.
 
 ### 2. Start it
 
 ```sh
-autolith-bridge
+.build/release/autolith-bridge
 ```
 
 On first launch, the bridge generates a random companion token and prints its file location. By default, it uses `$HOME/.local/state/autolith-bridge/token`, or `$XDG_STATE_HOME/autolith-bridge/token` when `XDG_STATE_HOME` is set. It reuses the token on later launches. The token file has mode 0600 inside a private mode-0700 directory.
 
-The bridge also creates its separate management credentials and starts Autolith. Leave it running in this terminal. To select a backend executable explicitly, run `AUTOLITH_EXECUTABLE=/absolute/path/to/autolith autolith-bridge`.
+The bridge then connects to the Autolith world server, running `autolith start` first if no world is running. Leave the bridge running in this terminal. To select the Autolith executable explicitly, run `AUTOLITH_EXECUTABLE=/absolute/path/to/autolith autolith-bridge`.
 
 ### 3. Connect the app
 
@@ -54,22 +56,21 @@ Connect Tailscale on the computer and iPad. In the app, enter your computer's Ta
 
 ## Companion bridge
 
-Run the bridge on macOS 14+ or Linux with glibc 2.34+. It uses SwiftNIO for loopback TCP, bounded HTTP/WebSocket parsers, and Swift Crypto on Linux. Run the backend on the same host. For a non-Nix build, install a Swift 5.10-compatible toolchain with Clang and Foundation/Dispatch libraries.
-The companion connects to Autolith's HMAC-authenticated management REPL over a private Unix socket. It sends bounded lexical Lisp requests that call session and replay functions. Use Autolith 0.49.0 or newer. Requests with uncertain delivery are never automatically replayed.
+Run the bridge on macOS 14+ or Linux with glibc 2.34+. It uses SwiftNIO for loopback TCP, bounded HTTP/WebSocket parsers, and Swift Crypto on Linux. Run Autolith on the same host. Building needs a Swift 5.10-compatible toolchain with Clang and Foundation/Dispatch libraries; Nix is optional.
 
-Follow the [quick start](#quick-start) for installation and pairing. To build without Nix, run `swift build -c release` and start `.build/release/autolith-bridge`. When copying a SwiftPM build, include `AutolithCompanion_AutolithBridge.bundle` on macOS or `AutolithCompanion_AutolithBridge.resources` on Linux beside the executable.
+Autolith 0.67.67 and newer run every session as a channel inside one background world server. The companion connects to that world's HMAC-authenticated management REPL at `$XDG_STATE_HOME/autolith/management/repl.sock` (default `~/.local/state/autolith/management/repl.sock`) and authenticates with `$XDG_CONFIG_HOME/autolith/management-repl.token` (default `~/.config/autolith/management-repl.token`). If the token file is missing, the bridge creates it: 32 random bytes, mode 0600, in an owned mode-0700 directory. The bridge sends bounded lexical Lisp requests that call world and channel functions. Requests with uncertain delivery are never automatically replayed.
 
-The bridge creates a separate management token and starts a dedicated Autolith process. It waits up to 30 seconds for an authenticated connection before opening the HTTP listener. The management files are stored in `gateway/` beside the companion token. Keep that directory and `management-endpoints.json` to retain access to running sessions across bridge restarts.
+Follow the [quick start](#quick-start) for pairing. When copying a SwiftPM build, include `AutolithCompanion_AutolithBridge.bundle` on macOS or `AutolithCompanion_AutolithBridge.resources` on Linux beside the executable.
 
-On Ctrl-C, SIGTERM, or SIGHUP, the bridge stops only the gateway process group it started. Sessions created through the app run separately. If the gateway exits, the bridge exits with an error instead of replaying requests or restarting it silently.
+At startup, the bridge checks the management REPL. If the world is unreachable, it runs `autolith start` once and waits up to 30 seconds for an authenticated connection before opening the HTTP listener. The bridge never stops the world: Ctrl-C, SIGTERM, or SIGHUP stops only the bridge, and sessions keep running. Restarting the bridge reconnects to the same sessions.
 
 Run `tailscale serve --bg http://127.0.0.1:4318`. Keep the existing HTTPS address and companion token in the phone app.
 
-### Use an existing management REPL
+### Use an explicit management REPL
 
-Set both `AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET` and `AUTOLITH_MANAGEMENT_REPL_TOKEN_FILE` to connect to an existing gateway. In this mode, the bridge does not start or stop Autolith. To return to automatic startup, unset both variables.
+Set both `AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET` and `AUTOLITH_MANAGEMENT_REPL_TOKEN_FILE` to connect to another management endpoint. In this mode, the bridge does not run `autolith start`. Unset both variables to use the world server defaults.
 
-Management RPC evaluates trusted Lisp with the host user's privileges. Keep its token on the host and separate from the phone-facing token. The bridge starts its gateway with Unix transport, a 60-second evaluation limit, an 8 MiB output limit, and a 32 MiB frame limit.
+Management RPC evaluates trusted Lisp with the host user's privileges. Keep its token on the host and separate from the phone-facing token. The world's management REPL has fixed limits: 10 seconds per evaluation and 256 KiB each for source and printed output.
 
 Live status and durable transcripts refresh through polling. This backend does not install token-streaming hooks or automatically stop idle sessions. Stop remains available explicitly in the app, and saved history remains available for Resume.
 
@@ -105,7 +106,7 @@ Visible message read receipts are batched in groups of at most 100 and validated
 
 The client reuses one bounded HTTP transport. Cancellation, bearer headers, response-size limits, and response buffers belong to individual requests; cookies and credential storage are disabled. The bridge supports sequential HTTP keep-alive requests and authenticates every request. HTTP errors, explicit connection closure, and half-closed input terminate reuse.
 
-Management calls serialize per endpoint, so a slow gateway discovery request does not hold up an independent managed session. Concurrent session-list readers share a one-second snapshot, invalidated around mutations. Commands are never automatically retried after uncertain delivery. A confirmed command releases that session's composer before transcript and session-list reconciliation completes.
+Management calls share one serialized connection to the world. Concurrent session-list readers share a one-second snapshot, invalidated around mutations. Commands are never automatically retried after uncertain delivery. A confirmed command releases that session's composer before transcript and session-list reconciliation completes.
 
 SwiftUI observes individual connection properties, so draft edits do not invalidate unrelated session and history views. Conversation layout stays capped at 100 message rows. Older and newer page controls retain access to the complete history, and new messages do not move a page the user is reading. Only content or session changes schedule disk cache writes; changes arriving during a save are retained for a subsequent save.
 
@@ -117,7 +118,7 @@ To permanently delete a saved conversation, stop its session first, then swipe l
 
 The sidebar shows running sessions, including ones started from the computer terminal, and saved conversations marked Stopped when no process is running. Their transcripts remain readable, and Resume session starts a new process for the same conversation in Ask mode. Sending a message resumes a paused session and steers an active session. Stop requests graceful shutdown and preserves the saved conversation.
 
-API sessions launch deliberately detached. They do not expect a terminal attachment and are not subject to localgroup's 60-second first-attachment watchdog. A disconnected iPad does not stop them.
+Sessions are channels of the world server. They need no terminal attachment, and a disconnected iPad does not stop them.
 
 New sessions select a computer workspace and permission mode. **Ask on Computer** requires a controlling terminal for command approvals; without one, Autolith refuses the protected command. **Automatic** uses Autolith's existing permission classifier for unattended work. The session menu can switch between these modes. This client does not impersonate terminal approval dialogs.
 
@@ -134,7 +135,7 @@ The harness has no companion-specific changes. To run the transport integration 
 
 ## Native controls
 
-- The model button above the transcript opens a searchable model picker grouped by provider. For sessions created by this companion, choices and completions come from that session's management endpoint. Older sessions without a known management socket use the gateway's configured catalog; their durable history and ordinary controls remain available.
+- The model button above the transcript opens a searchable model picker grouped by provider. Choices and completions come from the world server's model catalog.
 - Enter a parenthesized Lisp expression to run it through Autolith's local input path. Results appear directly in the transcript. Incomplete forms are rejected with the draft preserved. Ordinary local Lisp runs in the active session; `lisp.*` operations retain their disposable-worker behavior.
 - Return sends or runs the current input. Shift-Return inserts a newline; Command-Return also sends. Tab accepts the first suggested completion, or tap a suggestion. Completion works at nested forms and avoids strings/comments. Lisp-only results remain local session context until the first prompt persists the conversation, matching the terminal's behavior.
 - Command-N starts a session, Command-comma opens Settings, and Command-R refreshes. The sidebar supports pull to refresh. The session menu opens the system share sheet for its loaded transcript.

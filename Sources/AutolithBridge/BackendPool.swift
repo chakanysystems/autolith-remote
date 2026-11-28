@@ -7,49 +7,32 @@ import Darwin
 import Glibc
 #endif
 
-/// Serialize each endpoint independently. Never retry uncertain mutations.
+/// Serializes every request on the world server's single management connection.
+/// Never retry uncertain mutations.
 final class BackendPool: @unchecked Sendable {
-    private final class Endpoint {
-        let slot = DispatchSemaphore(value: 1)
-        let connection: ManagementRPC
-        var users = 0
-        var accessed = ProcessInfo.processInfo.systemUptime
-        init(path: String, tokenPath: String) { connection = ManagementRPC(socketPath: path, tokenPath: tokenPath) }
-    }
+    private static let operations: Set<String> = ["list", "create", "resume", "transcript", "transcript-source",
+                                                  "catalog", "tell", "pause", "kill", "delete", "stop-idle"]
+    private static let readOnly: Set<String> = ["list", "catalog", "transcript", "transcript-source"]
     private let lock = NSLock()
-    private let socketPath: String
-    private let tokenPath: String
-    private let mappingFile: URL
+    private let slot = DispatchSemaphore(value: 1)
+    private let connection: ManagementRPC
     private let template: String
-    private var connections: [String: Endpoint] = [:]
-    private var endpoints: [String: String]
-    private var gatewayID: String?
     private var listSnapshot: (data: Data, expires: TimeInterval)?
     private let projections = TranscriptProjectionCache()
 
-    init(socketPath: String, tokenPath: String, mappingFile: URL) throws {
-        self.socketPath = socketPath; self.tokenPath = tokenPath; self.mappingFile = mappingFile
+    init(socketPath: String, tokenPath: String) throws {
+        connection = ManagementRPC(socketPath: socketPath, tokenPath: tokenPath)
         guard let resource = Bundle.module.url(forResource: "Request", withExtension: "lisp") else {
             throw BridgeError.invalid("The companion's management request resource is missing.")
         }
         template = try String(contentsOf: resource, encoding: .utf8)
-        if FileManager.default.fileExists(atPath: mappingFile.path) {
-            let metadata = try FileManager.default.attributesOfItem(atPath: mappingFile.path)
-            guard metadata[.type] as? FileAttributeType == .typeRegular,
-                  (metadata[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-                  (metadata[.posixPermissions] as? NSNumber)?.intValue == 0o600,
-                  (metadata[.size] as? NSNumber)?.intValue ?? Int.max <= 1_048_576 else {
-                throw BridgeError.invalid("Management endpoint inventory must be a private, owned regular file.")
-            }
-            endpoints = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: mappingFile))
-        } else { endpoints = [:] }
     }
 
     func checkConnection(context: BackendRequestContext = BackendRequestContext()) throws {
-        try withEndpoint(socketPath, context: context) { connection in
-            let id = try exchange(["operation": "identity"], connection: connection, context: context)["id"] as? String
-            guard id != nil else { throw BridgeError.invalid("Management endpoint has no active Autolith session.") }
-            lock.lock(); gatewayID = id; lock.unlock()
+        try withConnection(context: context) { connection in
+            guard try exchange(["operation": "identity"], connection: connection, context: context)["id"] is String else {
+                throw BridgeError.invalid("Management endpoint did not identify an Autolith world.")
+            }
         }
     }
 
@@ -88,69 +71,25 @@ final class BackendPool: @unchecked Sendable {
     private func perform(_ request: Data, context: BackendRequestContext) throws -> Data {
         try context.check()
         guard request.count <= 262144,
-              var object = try JSONSerialization.jsonObject(with: request) as? [String: Any],
+              let object = try JSONSerialization.jsonObject(with: request) as? [String: Any],
               let operation = object["operation"] as? String,
-              ["list", "create", "resume", "transcript", "transcript-source", "catalog", "tell", "pause", "kill", "delete"].contains(operation) else {
+              Self.operations.contains(operation) else {
             throw BridgeError.invalid("Unsupported management operation.")
         }
-        object.removeValue(forKey: "managementSocket")
-        object.removeValue(forKey: "requireCurrent")
-        let id = object["id"] as? String
-        lock.lock()
-        let endpoint = id.flatMap { endpoints[$0] }
-        let reserved = gatewayID
-        lock.unlock()
-        guard id == nil || id != reserved else { throw BridgeError.invalid("The companion's gateway session is reserved for management.") }
-        var path = socketPath
-        if ["catalog", "transcript", "transcript-source", "tell", "pause"].contains(operation), let endpoint,
-           FileManager.default.fileExists(atPath: endpoint) {
-            path = endpoint
-            object["requireCurrent"] = true
-        }
-        var newSocket: String?
-        if operation == "create" || operation == "resume" {
-            // Adjacent to the private gateway socket, with a fixed-size generated name.
-            newSocket = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
-                .appendingPathComponent(UUID().uuidString + ".sock").path
-            guard newSocket!.utf8.count < 104 else {
-                throw BridgeError.invalid("Use a shorter management socket directory before creating sessions.")
-            }
-            object["managementSocket"] = newSocket!
-        }
-        let mutation = !["list", "catalog", "transcript", "transcript-source"].contains(operation)
+        let mutation = !Self.readOnly.contains(operation)
         if mutation { invalidateList() }
         defer { if mutation { invalidateList() } }
-        return try withEndpoint(path, context: context) { connection in
-        if operation == "list" {
-            lock.lock(); let cached = listSnapshot; lock.unlock()
-            if let cached, cached.expires > ProcessInfo.processInfo.systemUptime { return cached.data }
-        }
-        var currentGateway = reserved
-        if path == socketPath {
-            currentGateway = try exchange(["operation": "identity"], connection: connection, context: context)["id"] as? String
-            lock.lock(); gatewayID = currentGateway; lock.unlock()
-            guard id == nil || id != currentGateway else { throw BridgeError.invalid("The companion's gateway session is reserved for management.") }
-        }
-        var response = try exchange(object, connection: connection, context: context)
-        if operation == "list", let sessions = response["sessions"] as? [[String: Any]] {
-            response["sessions"] = sessions.filter { $0["id"] as? String != currentGateway }
-        }
-        if let newSocket, let created = response["id"] as? String {
-            lock.lock(); defer { lock.unlock() }
-            endpoints[created] = newSocket
-            do { try saveEndpoints() }
-            catch { throw BridgeError.invalid("The session was created as \(created), but its management endpoint could not be saved. Refresh before retrying.") }
-        }
-        if operation == "delete", let id {
-            lock.lock(); defer { lock.unlock() }
-            if let endpoint = endpoints.removeValue(forKey: id) { connections.removeValue(forKey: endpoint) }
-            try saveEndpoints()
-        }
-        let data = try JSONSerialization.data(withJSONObject: response)
-        if operation == "list", response["error"] == nil {
-            lock.lock(); listSnapshot = (data, ProcessInfo.processInfo.systemUptime + 1); lock.unlock()
-        }
-        return data
+        return try withConnection(context: context) { connection in
+            if operation == "list" {
+                lock.lock(); let cached = listSnapshot; lock.unlock()
+                if let cached, cached.expires > ProcessInfo.processInfo.systemUptime { return cached.data }
+            }
+            let response = try exchange(object, connection: connection, context: context)
+            let data = try JSONSerialization.data(withJSONObject: response)
+            if operation == "list", response["error"] == nil {
+                lock.lock(); listSnapshot = (data, ProcessInfo.processInfo.systemUptime + 1); lock.unlock()
+            }
+            return data
         }
     }
 
@@ -158,23 +97,10 @@ final class BackendPool: @unchecked Sendable {
         lock.lock(); listSnapshot = nil; lock.unlock()
     }
 
-    private func withEndpoint<T>(_ path: String, context: BackendRequestContext, operation: (ManagementRPC) throws -> T) throws -> T {
-        lock.lock()
-        let endpoint: Endpoint
-        if let existing = connections[path] { endpoint = existing }
-        else {
-            if connections.count >= 16, let oldest = connections.filter({ $0.value.users == 0 }).min(by: { $0.value.accessed < $1.value.accessed }) {
-                connections[oldest.key] = nil
-            }
-            endpoint = Endpoint(path: path, tokenPath: tokenPath)
-            connections[path] = endpoint
-        }
-        endpoint.users += 1
-        lock.unlock()
-        defer { lock.lock(); endpoint.users -= 1; endpoint.accessed = ProcessInfo.processInfo.systemUptime; lock.unlock() }
-        try acquire(endpoint.slot, context: context)
-        defer { endpoint.slot.signal() }
-        return try operation(endpoint.connection)
+    private func withConnection<T>(context: BackendRequestContext, operation: (ManagementRPC) throws -> T) throws -> T {
+        try acquire(slot, context: context)
+        defer { slot.signal() }
+        return try operation(connection)
     }
 
     private func acquire(_ slot: DispatchSemaphore, context: BackendRequestContext) throws {
@@ -187,11 +113,6 @@ final class BackendPool: @unchecked Sendable {
                 catch { slot.signal(); throw error }
             }
         }
-    }
-    private func saveEndpoints() throws {
-        try FileManager.default.createDirectory(at: mappingFile.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(endpoints).write(to: mappingFile, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mappingFile.path)
     }
 
     private func exchange(_ request: [String: Any], connection: ManagementRPC, context: BackendRequestContext) throws -> [String: Any] {

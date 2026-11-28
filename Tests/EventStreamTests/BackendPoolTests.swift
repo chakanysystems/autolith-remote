@@ -3,49 +3,43 @@ import Foundation
 @testable import AutolithBridge
 
 final class BackendPoolTests: XCTestCase {
-    func testSlowGatewayDoesNotBlockManagedSession() throws {
-        let gateway = try ManagementTestServer(), session = try ManagementTestServer()
-        defer { gateway.stop(); session.stop() }
-        let blocked = expectation(description: "gateway is listing")
+    func testSerializesRequestsOnTheWorldConnection() throws {
+        let server = try ManagementTestServer()
+        defer { server.stop() }
+        let blocked = expectation(description: "world is listing")
         let listed = expectation(description: "list completed")
-        let sent = expectation(description: "tell completed independently")
+        let sent = expectation(description: "tell completed after list")
         let release = DispatchSemaphore(value: 0)
         defer { release.signal() }
-        gateway.serve { socket in
-            try gateway.authenticate(socket)
-            _ = try gateway.receive(socket)
-            try gateway.reply(socket, ["id": "gateway"])
-            _ = try gateway.receive(socket)
+        let order = NSLock()
+        var completed: [String] = []
+        server.serve { socket in
+            try server.authenticate(socket)
+            XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "list")
             blocked.fulfill()
             _ = release.wait(timeout: .now() + 5)
-            try gateway.reply(socket, ["sessions": []])
+            try server.reply(socket, ["sessions": []])
+            XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "tell")
+            try server.reply(socket, ["ok": true])
         }
-        session.serve { socket in
-            try session.authenticate(socket)
-            let request = try ManagementTestServer.request(session.receive(socket))
-            XCTAssertEqual(request["operation"] as? String, "tell")
-            XCTAssertEqual(request["requireCurrent"] as? Bool, true)
-            try session.reply(socket, ["ok": true])
-        }
-        let mapping = gateway.directory.appendingPathComponent("map.json")
-        try JSONEncoder().encode(["s": session.path]).write(to: mapping)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mapping.path)
-        let pool = try BackendPool(socketPath: gateway.path, tokenPath: gateway.tokenPath, mappingFile: mapping)
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
         DispatchQueue.global().async {
             defer { listed.fulfill() }
-            do { _ = try pool.call(Data(#"{"operation":"list"}"#.utf8)) }
+            do { _ = try pool.call(Data(#"{"operation":"list"}"#.utf8)); order.lock(); completed.append("list"); order.unlock() }
             catch { XCTFail("List failed: \(error)") }
         }
         wait(for: [blocked], timeout: 3)
         DispatchQueue.global().async {
             defer { sent.fulfill() }
-            do { _ = try pool.call(Data(#"{"operation":"tell","id":"s","message":"hello"}"#.utf8)) }
+            do { _ = try pool.call(Data(#"{"operation":"tell","id":"s","message":"hello"}"#.utf8)); order.lock(); completed.append("tell"); order.unlock() }
             catch { XCTFail("Tell failed: \(error)") }
         }
-        wait(for: [sent], timeout: 2)
+        Thread.sleep(forTimeInterval: 0.2)
         release.signal()
-        wait(for: [listed], timeout: 3)
+        wait(for: [listed, sent], timeout: 3)
+        XCTAssertEqual(completed, ["list", "tell"])
     }
+
     func testRoutesJSONWithoutReaderInjectionAndReusesConnection() throws {
         let server = try ManagementTestServer()
         defer { server.stop() }
@@ -55,36 +49,50 @@ final class BackendPoolTests: XCTestCase {
             defer { complete.fulfill() }
             try server.authenticate(socket)
             XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "identity")
-            try server.reply(socket, ["id": "gateway"])
+            try server.reply(socket, ["id": "world-1"])
             let request = try ManagementTestServer.request(server.receive(socket))
             XCTAssertEqual(request["operation"] as? String, "tell")
             XCTAssertEqual(request["message"] as? String, message)
-            XCTAssertNil(request["managementSocket"])
-            XCTAssertNil(request["requireCurrent"])
             try server.reply(socket, ["ok": true])
-            XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "identity")
-            try server.reply(socket, ["id": "gateway"])
             XCTAssertEqual(try ManagementTestServer.request(server.receive(socket))["operation"] as? String, "list")
-            try server.reply(socket, ["sessions": [["id": "gateway"], ["id": "s"]]])
+            try server.reply(socket, ["sessions": [["id": "a"], ["id": "s"]]])
+            let stop = try ManagementTestServer.request(server.receive(socket))
+            XCTAssertEqual(stop["operation"] as? String, "stop-idle")
+            XCTAssertEqual(stop["id"] as? String, "s")
+            try server.reply(socket, ["ok": true])
         }
-        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath,
-                                   mappingFile: server.directory.appendingPathComponent("map.json"))
-        _ = try pool.call(JSONSerialization.data(withJSONObject: ["operation": "tell", "id": "s", "message": message,
-            "managementSocket": "/untrusted", "requireCurrent": true]))
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
+        try pool.checkConnection()
+        _ = try pool.call(JSONSerialization.data(withJSONObject: ["operation": "tell", "id": "s", "message": message]))
         let reply = try JSONSerialization.jsonObject(with: pool.call(Data(#"{"operation":"list"}"#.utf8))) as? [String: Any]
-        XCTAssertEqual((reply?["sessions"] as? [[String: String]])?.map { $0["id"] }, ["s"])
-        // The fixture serves no additional request: this must reuse the list snapshot.
+        XCTAssertEqual((reply?["sessions"] as? [[String: String]])?.map { $0["id"] }, ["a", "s"])
+        // The fixture serves no additional list request: this must reuse the list snapshot.
         let cached = try JSONSerialization.jsonObject(with: pool.call(Data(#"{"operation":"list"}"#.utf8))) as? [String: Any]
-        XCTAssertEqual((cached?["sessions"] as? [[String: String]])?.map { $0["id"] }, ["s"])
+        XCTAssertEqual((cached?["sessions"] as? [[String: String]])?.map { $0["id"] }, ["a", "s"])
+        _ = try pool.call(Data(#"{"operation":"stop-idle","id":"s"}"#.utf8))
+        wait(for: [complete], timeout: 5)
+    }
+
+    func testCheckConnectionRequiresWorldIdentity() throws {
+        let server = try ManagementTestServer()
+        defer { server.stop() }
+        let complete = expectation(description: "identity requested")
+        server.serve { socket in
+            defer { complete.fulfill() }
+            try server.authenticate(socket)
+            _ = try server.receive(socket)
+            try server.reply(socket, ["error": "no world"])
+        }
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
+        XCTAssertThrowsError(try pool.checkConnection())
         wait(for: [complete], timeout: 5)
     }
 
     func testRejectsArbitraryOperationsBeforeConnecting() throws {
         let server = try ManagementTestServer()
         defer { server.stop() }
-        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath,
-                                   mappingFile: server.directory.appendingPathComponent("map.json"))
-        for operation in ["evaluate", "identity", "stop-idle", "rpc-handshake"] {
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
+        for operation in ["evaluate", "identity", "rpc-handshake"] {
             XCTAssertThrowsError(try pool.call(JSONSerialization.data(withJSONObject: ["operation": operation])))
         }
     }
