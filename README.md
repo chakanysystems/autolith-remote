@@ -4,7 +4,7 @@ A native SwiftUI client for Autolith on your computer, with iPad sidebar navigat
 
 ## Quick start
 
-On the backend host, install Autolith 0.67.67 or newer (tested with 0.72.0) and configure your provider credentials. Make sure `autolith` is on `PATH`, and connect the host and your iPhone or iPad to the same Tailscale network.
+On the backend host, install Autolith 0.72 and configure your provider credentials. Make sure `autolith` is on `PATH`, and connect the host and your iPhone or iPad to the same Tailscale network.
 
 ### 1. Build the bridge
 
@@ -22,9 +22,11 @@ With Nix, `nix profile add github:chakanysystems/autolith-remote#autolith-bridge
 .build/release/autolith-bridge
 ```
 
+With the Nix profile install, run `autolith-bridge`.
+
 On first launch, the bridge generates a random companion token and prints its file location. By default, it uses `$HOME/.local/state/autolith-bridge/token`, or `$XDG_STATE_HOME/autolith-bridge/token` when `XDG_STATE_HOME` is set. It reuses the token on later launches. The token file has mode 0600 inside a private mode-0700 directory.
 
-The bridge then connects to the Autolith world server, running `autolith start` first if no world is running. Leave the bridge running in this terminal. To select the Autolith executable explicitly, run `AUTOLITH_EXECUTABLE=/absolute/path/to/autolith autolith-bridge`.
+The bridge then connects to the Autolith world server, running `autolith start` first if no world is running. Leave the bridge running in this terminal. To select the Autolith executable explicitly, set `AUTOLITH_EXECUTABLE=/absolute/path/to/autolith` when starting the bridge.
 
 ### 3. Connect the app
 
@@ -58,11 +60,11 @@ Connect Tailscale on the computer and iPad. In the app, enter your computer's Ta
 
 Run the bridge on macOS 14+ or Linux with glibc 2.34+. It uses SwiftNIO for loopback TCP, bounded HTTP/WebSocket parsers, and Swift Crypto on Linux. Run Autolith on the same host. Building needs a Swift 5.10-compatible toolchain with Clang and Foundation/Dispatch libraries; Nix is optional.
 
-Autolith 0.67.67 and newer run every session as a channel inside one background world server. The companion connects to that world's HMAC-authenticated management REPL at `$XDG_STATE_HOME/autolith/management/repl.sock` (default `~/.local/state/autolith/management/repl.sock`) and authenticates with `$XDG_CONFIG_HOME/autolith/management-repl.token` (default `~/.config/autolith/management-repl.token`). If the token file is missing, the bridge creates it: 32 random bytes, mode 0600, in an owned mode-0700 directory. The bridge sends bounded lexical Lisp requests that call world and channel functions. Requests with uncertain delivery are never automatically replayed.
+Autolith 0.72 runs every session as a channel inside one background world server. The companion connects to that world's HMAC-authenticated management REPL at `$XDG_STATE_HOME/autolith/management/repl.sock` (default `~/.local/state/autolith/management/repl.sock`) and authenticates with `$XDG_CONFIG_HOME/autolith/management-repl.token` (default `~/.config/autolith/management-repl.token`). If the token file is missing, the bridge creates it: 32 random bytes, mode 0600. A missing config directory is created with mode 0700; an existing one keeps its mode. The bridge sends bounded lexical Lisp requests that call world and channel functions. Requests with uncertain delivery are never automatically replayed.
 
 Follow the [quick start](#quick-start) for pairing. When copying a SwiftPM build, include `AutolithCompanion_AutolithBridge.bundle` on macOS or `AutolithCompanion_AutolithBridge.resources` on Linux beside the executable.
 
-At startup, the bridge checks the management REPL. If the world is unreachable, it runs `autolith start` once and waits up to 30 seconds for an authenticated connection before opening the HTTP listener. The bridge never stops the world: Ctrl-C, SIGTERM, or SIGHUP stops only the bridge, and sessions keep running. Restarting the bridge reconnects to the same sessions.
+At startup, the bridge checks the management REPL. If the socket is absent or refuses connections, it runs `autolith start` once and waits up to 30 seconds for an authenticated connection before opening the HTTP listener. Authentication and protocol failures are reported without starting a world. The world runs in its own session, so the bridge never stops it: Ctrl-C, SIGTERM, or SIGHUP stops only the bridge, and sessions keep running. Restarting the bridge reconnects to the same sessions.
 
 Run `tailscale serve --bg http://127.0.0.1:4318`. Keep the existing HTTPS address and companion token in the phone app.
 
@@ -70,7 +72,7 @@ Run `tailscale serve --bg http://127.0.0.1:4318`. Keep the existing HTTPS addres
 
 Set both `AUTOLITH_MANAGEMENT_REPL_UNIX_SOCKET` and `AUTOLITH_MANAGEMENT_REPL_TOKEN_FILE` to connect to another management endpoint. In this mode, the bridge does not run `autolith start`. Unset both variables to use the world server defaults.
 
-Management RPC evaluates trusted Lisp with the host user's privileges. Keep its token on the host and separate from the phone-facing token. The world's management REPL has fixed limits: 10 seconds per evaluation and 256 KiB each for source and printed output.
+Management RPC evaluates trusted Lisp with the host user's privileges. Keep its token on the host and separate from the phone-facing token. The world's management REPL has fixed limits: 10 seconds per evaluation and 256 KiB each for source and printed output. Requests whose Lisp form would exceed the source limit are rejected before sending. Transcripts arrive in pages below the output limit, oldest first after the requested cursor, and the bridge joins them. A full read keeps the newest 6 MiB and marks the reply `truncated`; an incremental read that reaches that size stops with `more`. Message text longer than 12,000 characters and tool text longer than 2,000 are cut and marked `clipped`.
 
 Live status and durable transcripts refresh through polling. This backend does not install token-streaming hooks or automatically stop idle sessions. Stop remains available explicitly in the app, and saved history remains available for Resume.
 
@@ -98,7 +100,7 @@ Other flakes can use `inputs.autolith-remote.packages.${system}.autolith-bridge`
 
 Recent transcripts appear immediately from a protected local cache while the computer validates their content revision. The cache retains up to 12 conversations, targets 32 MiB in memory, and caps its atomic disk snapshot at 64 MiB. Cache files are excluded from backups and separated by authenticated endpoint. Cached content can be viewed offline; the computer remains authoritative when connected.
 
-`transcript-sync` caches the history projection against all replay segments' file identities, sizes, nanosecond modification/change times, and live local-operation context. A full read is retained only if its source is stable before and after the read. Outbox and read-state revisions invalidate the decorated snapshot independently. Unchanged requests return without rereading, decorating, or hashing history. A known older content revision receives changed messages plus the authoritative ID order; unknown revisions receive a full replacement. Edits, deletions, reordering, and truncation therefore replace stale history. Deleted sessions are removed from memory and disk, and invalidated requests cannot restore them. Periodic reconciliation still catches edits made outside the running session.
+`transcript-sync` caches the history projection against all replay segments' file identities, sizes, nanosecond modification/change times, and the Lisp results a new session holds before its first prompt. A full read is retained only if its source is stable before and after the read. Outbox and read-state revisions invalidate the decorated snapshot independently. Unchanged requests return without rereading, decorating, or hashing history. A known older content revision receives changed messages plus the authoritative ID order; unknown revisions receive a full replacement. Edits, deletions, reordering, and truncation therefore replace stale history. Deleted sessions are removed from memory and disk, and invalidated requests cannot restore them. Periodic reconciliation still catches edits made outside the running session.
 
 Visible message read receipts are batched in groups of at most 100 and validated against the cached backend projection. After any older in-flight fetch completes, the client applies acknowledged IDs locally without another immediate history request. Its next synchronization obtains the canonical server revision. Siri indexing runs after visible content loads and indexes only changed messages in bounded batches. Run the companion and shared client regression checks with `swift test`.
 
@@ -106,7 +108,7 @@ Visible message read receipts are batched in groups of at most 100 and validated
 
 The client reuses one bounded HTTP transport. Cancellation, bearer headers, response-size limits, and response buffers belong to individual requests; cookies and credential storage are disabled. The bridge supports sequential HTTP keep-alive requests and authenticates every request. HTTP errors, explicit connection closure, and half-closed input terminate reuse.
 
-Management calls share one serialized connection to the world. Concurrent session-list readers share a one-second snapshot, invalidated around mutations. Commands are never automatically retried after uncertain delivery. A confirmed command releases that session's composer before transcript and session-list reconciliation completes.
+Management calls share one serialized connection to the world. Concurrent session-list readers share a one-second snapshot, served without waiting for the connection and invalidated around mutations. Commands are never automatically retried after uncertain delivery. A confirmed command releases that session's composer before transcript and session-list reconciliation completes.
 
 SwiftUI observes individual connection properties, so draft edits do not invalidate unrelated session and history views. Conversation layout stays capped at 100 message rows. Older and newer page controls retain access to the complete history, and new messages do not move a page the user is reading. Only content or session changes schedule disk cache writes; changes arriving during a save are retained for a subsequent save.
 
@@ -116,7 +118,7 @@ Sessions are grouped by project folder by default, with full paths to distinguis
 
 To permanently delete a saved conversation, stop its session first, then swipe left or long-press its sidebar row and choose Delete. Confirming removes its saved history and private attachments from the computer, keeping workspace files. Active conversations cannot be deleted, including if another client resumes one before deletion completes.
 
-The sidebar shows running sessions, including ones started from the computer terminal, and saved conversations marked Stopped when no process is running. Their transcripts remain readable, and Resume session starts a new process for the same conversation in Ask mode. Sending a message resumes a paused session and steers an active session. Stop requests graceful shutdown and preserves the saved conversation.
+The sidebar shows running sessions, including ones started from the computer terminal, and saved conversations marked Stopped when no host is running. Their transcripts remain readable, and Resume session reopens the channel in the world in Ask mode. Sending a message resumes a paused session and steers an active session. Stop requests graceful shutdown and preserves the saved conversation.
 
 Sessions are channels of the world server. They need no terminal attachment, and a disconnected iPad does not stop them.
 
@@ -135,13 +137,11 @@ The harness has no companion-specific changes. To run the transport integration 
 
 ## Native controls
 
-- The model button above the transcript opens a searchable model picker grouped by provider. Choices and completions come from the world server's model catalog.
-- Enter a parenthesized Lisp expression to run it through Autolith's local input path. Results appear directly in the transcript. Incomplete forms are rejected with the draft preserved. Ordinary local Lisp runs in the active session; `lisp.*` operations retain their disposable-worker behavior.
-- Return sends or runs the current input. Shift-Return inserts a newline; Command-Return also sends. Tab accepts the first suggested completion, or tap a suggestion. Completion works at nested forms and avoids strings/comments. Lisp-only results remain local session context until the first prompt persists the conversation, matching the terminal's behavior.
+- The model button above the transcript opens a searchable model picker grouped by provider. Models come from the session's running application, or from the configured, credentialed providers when no session is running. Operation completions come from the session's application when it runs; Common Lisp completions are always offered.
+- Enter a parenthesized Lisp expression to run it in the session on the computer. Results appear directly in the transcript. Incomplete forms are rejected with the draft preserved. `lisp.*` operations retain their disposable-worker behavior.
+- Return sends or runs the current input. Shift-Return inserts a newline; Command-Return also sends. Tab accepts the first suggested completion, or tap a suggestion. Completion works at nested forms and avoids strings/comments. In a new session, Lisp results are shown from the running session until the first prompt persists the conversation; like the terminal's, they are not part of the saved history.
 - Command-N starts a session, Command-comma opens Settings, and Command-R refreshes. The sidebar supports pull to refresh. The session menu opens the system share sheet for its loaded transcript.
 - Connection, initial history, model loading, mutations, session creation, and running work show contextual progress indicators. Searchable sheets, system materials, Dynamic Type, labeled status, and native sidebar disclosures follow Apple's [iPad guidance](https://developer.apple.com/design/human-interface-guidelines/designing-for-ipados).
-
-For full access to in-memory Lisp results and session-specific completions, stop and resume an older session through the companion once. Updating the companion does not replace an already running Lisp image.
 
 ## Live Activities
 
