@@ -154,7 +154,19 @@ per quote or backslash when printed as a Lisp string, and a separator."
                                       (conversation-storage-pathnames
                                        (conversation-pathname-for-id configuration identifier))))
                             'vector)
-            "context" (vector))))
+            "context" (coerce (mapcar (lambda (operation)
+                                       (format nil "~D:~(~A~)" (getf (rest operation) :seq)
+                                               (getf (rest operation) :status)))
+                                     (pending-operations identifier))
+                             'vector))))
+       (pending-operations (identifier)
+         ;; Before its first prompt persists, a channel keeps Lisp results only
+         ;; in its host, as the terminal shows them.
+         (let ((application (and (null (active-pathname identifier))
+                                 (hosted-application identifier))))
+           (and application
+                (ignore-errors
+                 (conversation-user-operation-snapshot (application-conversation application))))))
        (transcript ()
          ;; One page: the oldest shown events after the cursor that fit the
          ;; budget. "more" asks the caller to continue after the last id.
@@ -182,6 +194,17 @@ per quote or backslash when printed as a Lisp string, and a separator."
                             (return-from collect))
                           (incf size cost)
                           (push event kept)))))))))
+           ;; Unpersisted Lisp results: the newest that fit, after any history.
+           (when (zerop after)
+             (let ((pending nil))
+               (dolist (operation (reverse (pending-operations identifier)))
+                 (let ((event (event-json operation)))
+                   (setf (gethash "id" event)
+                         (format nil "operation-~D" (getf (rest operation) :seq)))
+                   (when (> (incf size (printed-size event)) transcript-budget)
+                     (return))
+                   (push event pending)))
+               (setf kept (revappend pending kept))))
            (json-object "events" (coerce (nreverse kept) 'vector)
                         "more" (if more t :json-false)
                         "replaceEvents" (if (zerop after) t :json-false))))
@@ -198,34 +221,62 @@ per quote or backslash when printed as a Lisp string, and a separator."
                            (find identifier (world-server--hosts server)
                                  :key #'world-host-channel :test #'equal))))
            (and host (eq (world-host-health host) ':ready) (world-host-application host))))
+       (world-channel-p (identifier)
+         (let ((channel (ignore-errors
+                         (world-channel-designated (world-load configuration) configuration
+                                                   identifier :error-p nil))))
+           (and channel (equal (channel-identifier channel) identifier))))
        (tell (identifier text)
-         ;; A hosted channel takes the text as typed input, like its terminal.
-         ;; World delivery needs a durable channel and serves it when idle.
-         (let ((application (hosted-application identifier)))
-           (if application
-               (progn
-                 (application-world-terminal-resume application)
-                 (application-input-controller--handle-submission
-                  (application-input-controller application)
-                  (user-message-input-create :text text)))
-               (world-call ':tell (list :channel identifier :text text)))))
+         (when (and (input-lisp-p text) (application-lisp-input-incomplete-p text))
+           (fail "The Lisp form is incomplete. Finish it before sending."))
+         (if (world-channel-p identifier)
+             ;; WORLD-SERVER-TELL evaluates Lisp in the channel's host and
+             ;; delivers prose as the person's durable message.
+             (world-call ':tell (list :channel identifier :text text))
+             ;; A fresh channel enters the world store with its first message,
+             ;; so submit to its host as WORLD-SERVER-TELL does for Lisp. That
+             ;; also calls the input controller from another thread, the
+             ;; server's dispatch thread.
+             (let ((application (or (hosted-application identifier)
+                                    (fail "The session is not running."))))
+               (application-world-terminal-resume application)
+               (application-input-controller--handle-submission
+                (application-input-controller application)
+                (if (input-lisp-p text) text (user-message-input-create :text text))
+                :interactive-p nil))))
+       (configured-model-items ()
+         ;; The model picker's offer: credentialed providers and the configured one.
+         (let ((current (ignore-errors (configuration-model-registration configuration))))
+           (loop for registration in (provider-registrations)
+                 when (or (eq registration current)
+                          (eq (provider-credential-status configuration registration :refresh-p nil)
+                              ':available))
+                   append (loop for metadata in (provider-registration-models registration)
+                                collect (list :name (provider-model-selection-id
+                                                     (provider-model-name metadata) registration)
+                                              :group (provider-registration-name registration)
+                                              :description (or (provider-model-description metadata) ""))))))
        (catalog ()
-         (let ((application (some-application)))
-           (unless application
-             (fail "No channel is running to describe the model catalog."))
+         ;; Prefer the requested channel's application, then any hosted one.
+         ;; Without one, list configured models and no operation completions.
+         (let* ((identifier (json-get request "id"))
+                (application (or (and (non-empty-string-p identifier) (hosted-application identifier))
+                                 (some-application))))
            (json-object
             "models" (coerce (mapcar (lambda (item)
                                        (json-object "id" (getf item :name)
                                                     "provider" (getf item :group)
                                                     "description" (getf item :description)))
-                                     (application--model-items application))
+                                     (if application
+                                         (application--model-items application)
+                                         (configured-model-items)))
                              'vector)
             "completions"
             (coerce (mapcar (lambda (item)
                               (json-object "name" (getf item :name)
                                            "hint" (or (getf item :argument) "")
                                            "description" (getf item :description)))
-                            (append (application-operation-completion-entries application)
+                            (append (and application (application-operation-completion-entries application))
                                     (let ((entries nil))
                                       (do-external-symbols (symbol (find-package '#:cl) entries)
                                         (when (fboundp symbol)
@@ -254,32 +305,38 @@ per quote or backslash when printed as a Lisp string, and a separator."
                                                 :new-p t :permission-mode mode))
                        :session-id))))))
     (json-encode
-     (let ((operation (required "operation")))
-       (cond
-         ((string= operation "identity")
-          (json-object "id" (format nil "world-~A" (getf (rest (rest (world-entry))) :pid))))
-         ((string= operation "list") (json-object "sessions" (sessions)))
-         ((string= operation "transcript") (transcript))
-         ((string= operation "transcript-source") (transcript-source))
-         ((string= operation "catalog") (catalog))
-         ((string= operation "create") (json-object "id" (open-channel nil)))
-         ((string= operation "resume") (json-object "id" (open-channel t)))
-         ((string= operation "delete")
-          (let ((identifier (required "id")))
-            (when (live-status identifier)
-              (world-call ':close (list :channel identifier))
-              ;; Removal needs the channel's lease, released once its host exits.
-              (loop repeat 50 while (live-status identifier) do (sleep 0.1)))
-            (channel-remove configuration (list identifier) :tool-name "autolith-bridge")
-            (json-object "ok" t)))
-         ((string= operation "tell")
-          (tell (required "id") (required "message"))
-          (json-object "ok" t))
-         ((string= operation "pause")
-          (channel-call (required "id") ':pause)
-          (json-object "ok" t))
-         ((member operation '("kill" "stop-idle") :test #'string=)
-          (world-call ':close (list :channel (required "id")
-                                    :unattached-only-p (string= operation "stop-idle")))
-          (json-object "ok" t))
-         (t (fail "Unsupported companion operation.")))))))
+     (handler-case
+       (let ((operation (required "operation")))
+         (cond
+           ((string= operation "identity")
+            (let ((pid (getf (rest (rest (world-entry))) :pid)))
+              (unless (integerp pid)
+                (fail "The world endpoint record names no process."))
+              (json-object "id" (format nil "world-~D" pid))))
+           ((string= operation "list") (json-object "sessions" (sessions)))
+           ((string= operation "transcript") (transcript))
+           ((string= operation "transcript-source") (transcript-source))
+           ((string= operation "catalog") (catalog))
+           ((string= operation "create") (json-object "id" (open-channel nil)))
+           ((string= operation "resume") (json-object "id" (open-channel t)))
+           ((string= operation "delete")
+            (let ((identifier (required "id")))
+              (when (live-status identifier)
+                (fail "Stop the session before deleting it."))
+              ;; Removal takes the channel's lease, so a host started after the
+              ;; check makes it fail rather than lose live work.
+              (channel-remove configuration (list identifier) :tool-name "autolith-bridge")
+              (json-object "ok" t)))
+           ((string= operation "tell")
+            (tell (required "id") (required "message"))
+            (json-object "ok" t))
+           ((string= operation "pause")
+            (channel-call (required "id") ':pause)
+            (json-object "ok" t))
+           ((member operation '("kill" "stop-idle") :test #'string=)
+            (world-call ':close (list :channel (required "id")
+                                      :unattached-only-p (string= operation "stop-idle")))
+            (json-object "ok" t))
+           (t (fail "Unsupported companion operation."))))
+       ;; Report failures as data; the endpoint would print the condition unreadably.
+       (error (condition) (json-object "error" (princ-to-string condition)))))))
