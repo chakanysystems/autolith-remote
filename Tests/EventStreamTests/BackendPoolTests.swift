@@ -88,6 +88,30 @@ final class BackendPoolTests: XCTestCase {
         wait(for: [complete], timeout: 5)
     }
 
+    func testFollowsTranscriptPagesFromTheCursor() throws {
+        let server = try ManagementTestServer()
+        defer { server.stop() }
+        let complete = expectation(description: "pages served")
+        server.serve { socket in
+            defer { complete.fulfill() }
+            try server.authenticate(socket)
+            var request = try ManagementTestServer.request(server.receive(socket))
+            XCTAssertEqual(request["after"] as? Int, 5)
+            try server.reply(socket, ["events": [["id": "6"], ["id": "7"]], "more": true, "replaceEvents": false])
+            request = try ManagementTestServer.request(server.receive(socket))
+            XCTAssertEqual(request["operation"] as? String, "transcript")
+            XCTAssertEqual(request["after"] as? Int, 7)
+            try server.reply(socket, ["events": [["id": "8"]], "more": false, "replaceEvents": false])
+        }
+        let pool = try BackendPool(socketPath: server.path, tokenPath: server.tokenPath)
+        let data = try pool.call(Data(#"{"operation":"transcript","id":"s","after":5}"#.utf8))
+        let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertEqual((reply?["events"] as? [[String: Any]])?.compactMap { $0["id"] as? String }, ["6", "7", "8"])
+        XCTAssertEqual(reply?["replaceEvents"] as? Bool, false)
+        XCTAssertNil(reply?["more"])
+        wait(for: [complete], timeout: 5)
+    }
+
     func testRejectsArbitraryOperationsBeforeConnecting() throws {
         let server = try ManagementTestServer()
         defer { server.stop() }

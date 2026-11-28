@@ -42,13 +42,46 @@ final class BackendPool: @unchecked Sendable {
 
     func call(_ request: Data, context: BackendRequestContext = BackendRequestContext()) throws -> Data {
         if let object = try JSONSerialization.jsonObject(with: request) as? [String: Any],
-           object["operation"] as? String == "transcript", let id = object["id"] as? String,
-           (object["after"] as? Int ?? 0) == 0 {
+           object["operation"] as? String == "transcript", let id = object["id"] as? String {
+            guard (object["after"] as? Int ?? 0) == 0 else { return try transcript(object, context: context) }
             return try projections.load(sessionID: id, context: context,
                 source: { try self.transcriptRevision(id, context: context) },
-                fetch: { try self.perform(request, context: context) })
+                fetch: { try self.transcript(object, context: context) })
         }
         return try perform(request, context: context)
+    }
+
+    /// Bytes of transcript JSON one reply may assemble, below the app's 8 MiB response bound.
+    static let transcriptLimit = 6 * 1024 * 1024
+
+    /// The world returns the oldest events after a cursor in pages that fit its printed-output
+    /// bound. Follow "more" until the history is complete. Past `transcriptLimit`, a full read
+    /// keeps the newest pages and reports "truncated"; an incremental read stops and keeps "more"
+    /// so its caller never skips events.
+    private func transcript(_ object: [String: Any], context: BackendRequestContext) throws -> Data {
+        let first = object["after"] as? Int ?? 0
+        var after = first, pages: [(events: [[String: Any]], bytes: Int)] = [], bytes = 0
+        var more = false, truncated = false
+        while true {
+            var request = object; request["after"] = after
+            let data = try perform(JSONSerialization.data(withJSONObject: request), context: context)
+            guard let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any], reply["error"] == nil else { return data }
+            let events = reply["events"] as? [[String: Any]] ?? []
+            pages.append((events, data.count)); bytes += data.count
+            guard reply["more"] as? Bool == true else { break }
+            guard let last = (events.last?["id"] as? String).flatMap(Int.init), last > after else {
+                throw BridgeError.invalid("The transcript page did not advance.")
+            }
+            after = last
+            if bytes > Self.transcriptLimit {
+                guard first == 0 else { more = true; break }
+                while bytes > Self.transcriptLimit, pages.count > 1 { bytes -= pages.removeFirst().bytes; truncated = true }
+            }
+        }
+        var reply: [String: Any] = ["events": pages.flatMap(\.events), "replaceEvents": first == 0]
+        if more { reply["more"] = true }
+        if truncated { reply["truncated"] = true }
+        return try JSONSerialization.data(withJSONObject: reply)
     }
 
     func transcriptRevision(_ id: String, context: BackendRequestContext) throws -> String {

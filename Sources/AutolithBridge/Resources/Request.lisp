@@ -1,10 +1,12 @@
 ;; Evaluated as one lexical form through the world server's authenticated
-;; management REPL (Autolith 0.67.67 or newer). Sessions are the person's
+;; management REPL (verified against Autolith 0.72). Sessions are the person's
 ;; channels in that world. No definitions or observer hooks are installed.
 (let* ((request (json-decode __REQUEST_JSON__))
        (configuration (configuration-create :defer-provider-validation-p t))
-       ;; The endpoint bounds printed output at 256 KiB; leave room for quoting.
-       (transcript-budget 150000)
+       ;; The endpoint prints at most 256 KiB. One transcript page stays well
+       ;; below that, measured as printed (see PRINTED-SIZE).
+       (transcript-budget 200000)
+       ;; Longer texts are clipped and marked "clipped"; there is no full-text fetch.
        (event-text-limit 12000)
        (tool-text-limit 2000))
   (labels
@@ -97,10 +99,12 @@
                     and collect session)
             'vector)))
        (clip (text limit)
+         "Return TEXT cut to LIMIT characters, and whether it was cut."
          (if (> (length text) limit)
-             (concatenate 'string (subseq text 0 limit) "
+             (values (concatenate 'string (subseq text 0 limit) "
 [truncated]")
-             text))
+                     t)
+             (values text nil)))
        (event-json (record)
          (let* ((fields (rest record))
                 (kind (or (getf fields :role) (first record)))
@@ -108,19 +112,30 @@
                                (format nil "~A~%~A" (getf fields :source) (getf fields :result)))
                              (getf fields :content) (getf fields :output)
                              (getf fields :arguments) (getf fields :message) "")))
-           (json-object "id" (princ-to-string (getf fields :seq))
-                        "timestamp" (unix-time (getf fields :time))
-                        "role" (keyword-text kind)
-                        "tool" (princ-to-string (or (getf fields :tool) ""))
-                        "text" (clip (if (stringp content)
-                                         content
-                                         (with-standard-io-syntax
-                                           (let ((*print-readably* nil))
-                                             (prin1-to-string content))))
-                                     ;; Tool traffic is bulky; keep room for more turns.
-                                     (if (member (first record) '(:tool-call :tool-result))
-                                         tool-text-limit
-                                         event-text-limit)))))
+           (multiple-value-bind (text clipped)
+               (clip (if (stringp content)
+                         content
+                         (with-standard-io-syntax
+                           (let ((*print-readably* nil))
+                             (prin1-to-string content))))
+                     ;; Tool traffic is bulky; keep room for more turns.
+                     (if (member (first record) '(:tool-call :tool-result))
+                         tool-text-limit
+                         event-text-limit))
+             (let ((event (json-object "id" (princ-to-string (getf fields :seq))
+                                       "timestamp" (unix-time (getf fields :time))
+                                       "role" (keyword-text kind)
+                                       "tool" (princ-to-string (or (getf fields :tool) ""))
+                                       "text" text)))
+               (when clipped (setf (gethash "clipped" event) t))
+               event))))
+       (printed-size (event)
+         "Octets EVENT adds to the printed reply: its UTF-8 JSON, one escape
+per quote or backslash when printed as a Lisp string, and a separator."
+         (let ((json (json-encode event)))
+           (+ (length (sb-ext:string-to-octets json :external-format :utf-8))
+              (count-if (lambda (character) (member character '(#\" #\\))) json)
+              1)))
        (shown-record-p (projected)
          (member (first projected) '(:message :assistant :tool-call :tool-result :user-operation :error)))
        (conversation (identifier)
@@ -141,30 +156,35 @@
                             'vector)
             "context" (vector))))
        (transcript ()
+         ;; One page: the oldest shown events after the cursor that fit the
+         ;; budget. "more" asks the caller to continue after the last id.
          (let ((identifier (required "id"))
                (after (or (json-get request "after") 0))
-               (events nil))
+               (kept nil)
+               (size 0)
+               (more nil))
            (unless (typep after '(integer 0))
              (fail "after must be a nonnegative integer."))
            ;; A channel that has not persisted its first message has no history yet.
            (when (or (active-pathname identifier) (not (live-status identifier)))
-             (conversation-replay--map-records
-              (conversation identifier)
-              (lambda (record)
-                (when (> (or (getf (rest record) :seq) 0) after)
-                  (let ((projected (conversation-replay-project-record record)))
-                    (when (and projected (shown-record-p projected))
-                      (push (event-json projected) events)))))))
-           ;; EVENTS is newest first. Keep the newest that fit the output bound.
-           (let ((kept nil) (size 0) (truncated nil))
-             (dolist (event events)
-               (incf size (+ 64 (length (gethash "text" event))))
-               (if (> size transcript-budget)
-                   (progn (setf truncated t) (return))
-                   (push event kept)))
-             (json-object "events" (coerce kept 'vector)
-                          "truncated" (if truncated t :json-false)
-                          "replaceEvents" (if (zerop after) t :json-false)))))
+             (block collect
+               (conversation-replay--map-records
+                (conversation identifier)
+                (lambda (record)
+                  (when (> (or (getf (rest record) :seq) 0) after)
+                    (let ((projected (conversation-replay-project-record record)))
+                      (when (and projected (shown-record-p projected))
+                        (let* ((event (event-json projected))
+                               (cost (printed-size event)))
+                          ;; A page always holds at least one event.
+                          (when (and kept (> (+ size cost) transcript-budget))
+                            (setf more t)
+                            (return-from collect))
+                          (incf size cost)
+                          (push event kept)))))))))
+           (json-object "events" (coerce (nreverse kept) 'vector)
+                        "more" (if more t :json-false)
+                        "replaceEvents" (if (zerop after) t :json-false))))
        (some-application ()
          ;; The evaluator thread has no application; borrow a channel's.
          (dolist (thread (sb-thread:list-all-threads))
