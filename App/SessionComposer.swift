@@ -103,7 +103,12 @@ struct SessionComposer: View {
             if lisp {
                 Label("Lisp runs in this session on your computer", systemImage: "terminal").font(.caption).foregroundStyle(.secondary)
             }
-        }.padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: 900).frame(maxWidth: .infinity)
+        }.padding(.horizontal, 16).padding(.top, 8)
+            // Extend into the home-indicator area: the 44 pt control row already
+            // centers its labels with room to spare. Keyboard avoidance still applies.
+            .padding(.bottom, 4)
+            .frame(maxWidth: 900).frame(maxWidth: .infinity)
+            .ignoresSafeArea(.container, edges: .bottom)
             .onAppear { selection = NSRange(location: (draft as NSString).length, length: 0) }
             .sheet(isPresented: $pickingModel) { ModelPicker(connection: connection, session: session) }
     }
