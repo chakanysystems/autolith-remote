@@ -37,10 +37,11 @@ final class BackgroundWorkTests: XCTestCase {
             return cache
         }
         XCTAssertNil(prepared.presentations["1"])
+        guard case .text(let markdown)? = prepared.presentations["2"]?.blocks?.first else { return XCTFail("no text block") }
         #if canImport(Darwin)
-        XCTAssertEqual(prepared.presentations["2"]?.markdown.map { String($0.characters) }, "new\nline")
+        XCTAssertEqual(String(markdown.characters), "new\nline")
         #else
-        XCTAssertEqual(prepared.presentations["2"]?.markdown.map { String($0.characters) }, "**new**\nline")
+        XCTAssertEqual(String(markdown.characters), "**new**\nline")
         #endif
         XCTAssertNotNil(prepared.byteCost)
         XCTAssertEqual(prepared.shareText, "assistant:\n**new**\nline")
