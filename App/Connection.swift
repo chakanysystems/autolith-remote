@@ -595,13 +595,14 @@ struct Reply: Codable, Sendable {
         }
         return await control("tell", id: session.id, message: command)
     }
-    func control(_ operation: String, id: String, message: String? = nil) async -> Bool {
+    func control(_ operation: String, id: String, message: String? = nil, photos: [Data] = []) async -> Bool {
         guard !switching, !creatingSession, let command = commands.begin(id) else { return false }
         let captured = context
         defer { commands.finish(id, token: command) }
         do {
             var payload: [String: Any] = ["operation": operation, "id": id]
             if let message { payload["message"] = message }
+            if !photos.isEmpty { payload["photos"] = photos.map { $0.base64EncodedString() } }
             let reply = try await call(payload, context: captured)
             try SiriMessageReceipt.confirmed(reply.ok)
             guard isCurrent(captured), !Task.isCancelled else { return false }

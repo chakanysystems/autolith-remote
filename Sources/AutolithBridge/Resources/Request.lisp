@@ -226,24 +226,50 @@ per quote or backslash when printed as a Lisp string, and a separator."
                          (world-channel-designated (world-load configuration) configuration
                                                    identifier :error-p nil))))
            (and channel (equal (channel-identifier channel) identifier))))
-       (tell (identifier text)
+       (tell (identifier text images)
+         ;; IMAGES are local photo files the bridge wrote; Autolith copies them
+         ;; into its own store before this returns.
          (when (and (input-lisp-p text) (application-lisp-input-incomplete-p text))
            (fail "The Lisp form is incomplete. Finish it before sending."))
-         (if (world-channel-p identifier)
-             ;; WORLD-SERVER-TELL evaluates Lisp in the channel's host and
-             ;; delivers prose as the person's durable message.
-             (world-call ':tell (list :channel identifier :text text))
-             ;; A fresh channel enters the world store with its first message,
-             ;; so submit to its host as WORLD-SERVER-TELL does for Lisp. That
-             ;; also calls the input controller from another thread, the
-             ;; server's dispatch thread.
-             (let ((application (or (hosted-application identifier)
-                                    (fail "The session is not running."))))
-               (application-world-terminal-resume application)
-               (application-input-controller--handle-submission
-                (application-input-controller application)
-                (if (input-lisp-p text) text (user-message-input-create :text text))
-                :interactive-p nil))))
+         (when (and images (input-lisp-p text))
+           (fail "Photos go with a message, not with Lisp."))
+         (cond ((and images (world-channel-p identifier))
+                ;; WORLD-SERVER-TELL takes text only, so send the person's
+                ;; message with its photos as it would.
+                (let ((person (or (world-human-participant (world-load configuration))
+                                  (fail "No person is in the world yet."))))
+                  (world-message-send configuration
+                                      :sender  (participant-identifier person)
+                                      :channel identifier
+                                      :text    text
+                                      :images  images)))
+               ((world-channel-p identifier)
+                ;; WORLD-SERVER-TELL evaluates Lisp in the channel's host and
+                ;; delivers prose as the person's durable message.
+                (world-call ':tell (list :channel identifier :text text)))
+               (t
+                ;; A fresh channel enters the world store with its first message,
+                ;; so submit to its host as WORLD-SERVER-TELL does for Lisp. That
+                ;; also calls the input controller from another thread, the
+                ;; server's dispatch thread. Queued input names its images and
+                ;; reads them later, so copy the photos into Autolith's image
+                ;; store first, as WORLD-MESSAGE-SEND does.
+                (let ((application (or (hosted-application identifier)
+                                       (fail "The session is not running.")))
+                      (stored (mapcar (lambda (image)
+                                        (image-attachment-pathname
+                                         (image-input-prepare
+                                          (image-input-validate-pathname image)
+                                          (merge-pathnames "world/images/"
+                                                           (config :data-root configuration)))))
+                                      images)))
+                  (application-world-terminal-resume application)
+                  (application-input-controller--handle-submission
+                   (application-input-controller application)
+                   (if (input-lisp-p text)
+                       text
+                       (user-message-input-create :text text :image-pathnames stored))
+                   :interactive-p nil)))))
        (configured-model-items ()
          ;; The model picker's offer: credentialed providers and the configured one.
          (let ((current (ignore-errors (configuration-model-registration configuration))))
@@ -328,7 +354,12 @@ per quote or backslash when printed as a Lisp string, and a separator."
               (channel-remove configuration (list identifier) :tool-name "autolith-bridge")
               (json-object "ok" t)))
            ((string= operation "tell")
-            (tell (required "id") (required "message"))
+            (let ((images (coerce (or (json-get request "images") #()) 'list))
+                  (message (or (json-get request "message") "")))
+              (unless (and (stringp message) (every #'stringp images)
+                           (or images (non-empty-string-p message)))
+                (fail "Missing string message."))
+              (tell (required "id") message images))
             (json-object "ok" t))
            ((string= operation "pause")
             (channel-call (required "id") ':pause)

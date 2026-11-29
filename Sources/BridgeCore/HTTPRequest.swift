@@ -16,9 +16,11 @@ public struct HTTPRequest {
         public let keepAlive: Bool
     }
 
+    public static let defaultBodyLimit = 262_144
+
     /// Complete framing validation before accepting a potentially slow request body.
-    public static func parseHeader(_ data: Data) throws -> Header? {
-        guard data.count <= 280_000 else { throw BridgeError.invalid("Request too large") }
+    /// `maximumBody` gives the largest body allowed for the request's authorization header.
+    public static func parseHeader(_ data: Data, maximumBody: (String) -> Int = { _ in defaultBodyLimit }) throws -> Header? {
         guard let boundary = data.range(of: Data("\r\n\r\n".utf8)) else {
             if data.count > 8192 { throw BridgeError.invalid("Headers too large") }
             return nil
@@ -34,14 +36,17 @@ public struct HTTPRequest {
             guard headers[key] == nil else { throw BridgeError.invalid("Duplicate header") }
             headers[key] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
+        let authorization = headers["authorization"] ?? ""
+        let limit = maximumBody(authorization)
         guard headers["transfer-encoding"] == nil,
-              let raw = headers["content-length"], let count = Int(raw), (0...262144).contains(count) else { throw BridgeError.invalid("Invalid content length") }
+              let raw = headers["content-length"], let count = Int(raw), (0...limit).contains(count) else { throw BridgeError.invalid("Invalid content length") }
+        guard data.count <= boundary.upperBound + limit else { throw BridgeError.invalid("Request too large") }
         let close = headers["connection"]?.lowercased().split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == "close" } == true
-        return Header(authorization: headers["authorization"] ?? "", contentLength: count, bodyOffset: boundary.upperBound, keepAlive: !close)
+        return Header(authorization: authorization, contentLength: count, bodyOffset: boundary.upperBound, keepAlive: !close)
     }
 
-    public static func parse(_ data: Data) throws -> HTTPRequest? {
-        guard let header = try parseHeader(data) else { return nil }
+    public static func parse(_ data: Data, maximumBody: (String) -> Int = { _ in defaultBodyLimit }) throws -> HTTPRequest? {
+        guard let header = try parseHeader(data, maximumBody: maximumBody) else { return nil }
         let available = data.count - header.bodyOffset
         guard available >= header.contentLength else { return nil }
         guard available == header.contentLength else { throw BridgeError.invalid("Pipelining is unsupported") }
