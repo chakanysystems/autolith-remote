@@ -44,12 +44,6 @@ struct PromptEditor: UIViewRepresentable {
         view.delegate = context.coordinator
         view.backgroundColor = .clear
         view.returnKeyType = .send
-        view.autocorrectionType = .no
-        view.spellCheckingType = .no
-        view.smartInsertDeleteType = .no
-        view.smartQuotesType = .no
-        view.smartDashesType = .no
-        view.autocapitalizationType = .none
         view.adjustsFontForContentSizeCategory = true
         view.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
         view.accessibilityLabel = "Prompt or Lisp expression"

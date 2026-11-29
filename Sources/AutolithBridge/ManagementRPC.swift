@@ -102,6 +102,12 @@ indirect enum ManagementForm: Equatable {
     }
 }
 
+/// No endpoint listens at the socket path: it is absent or refuses connections.
+/// Only this means the world is not running; other failures are reported as they are.
+struct ManagementUnavailable: Error, LocalizedError {
+    let errorDescription: String?
+}
+
 /// One serial HMAC-authenticated Unix connection. A failed evaluation is never replayed.
 final class ManagementRPC {
     let socketPath: String
@@ -117,9 +123,12 @@ final class ManagementRPC {
     deinit { disconnect() }
     private func disconnect() { if descriptor >= 0 { close(descriptor); descriptor = -1 } }
 
+    /// The endpoint's maximum source size, in octets.
+    static let sourceLimit = 262_144
+
     func evaluate(_ source: String, context: BackendRequestContext = BackendRequestContext()) throws -> [String] {
         self.context = context
-        guard source.utf8.count <= 262144 else { throw BridgeError.invalid("Management source exceeds the size limit.") }
+        guard source.utf8.count <= Self.sourceLimit else { throw BridgeError.invalid("Management source exceeds the size limit.") }
         do {
             try context.check()
             let deadline = ProcessInfo.processInfo.systemUptime + min(timeout, context.remaining)
@@ -155,8 +164,11 @@ final class ManagementRPC {
             throw BridgeError.invalid("Management socket path is too long or invalid.")
         }
         var metadata = stat()
-        guard lstat(socketPath, &metadata) == 0, metadata.st_uid == getuid(),
-              metadata.st_mode & S_IFMT == S_IFSOCK, metadata.st_mode & 0o7777 == 0o600 else {
+        guard lstat(socketPath, &metadata) == 0 else {
+            guard errno == ENOENT else { throw BridgeError.invalid("Cannot inspect the management socket.") }
+            throw ManagementUnavailable(errorDescription: "No Autolith management socket exists at \(socketPath).")
+        }
+        guard metadata.st_uid == getuid(), metadata.st_mode & S_IFMT == S_IFSOCK, metadata.st_mode & 0o7777 == 0o600 else {
             throw BridgeError.invalid("Management socket must be owned by you with mode 0600. Enable Autolith's management REPL first.")
         }
         #if canImport(Darwin)
@@ -186,6 +198,9 @@ final class ManagementRPC {
             }
         }
         if result != 0 {
+            if errno == ECONNREFUSED || errno == ENOENT {
+                throw ManagementUnavailable(errorDescription: "Nothing is listening on the Autolith management socket.")
+            }
             guard errno == EINPROGRESS else { throw BridgeError.invalid("Cannot connect to Autolith management RPC.") }
             try wait(POLLOUT, deadline: deadline)
             var error: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)

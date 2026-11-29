@@ -86,6 +86,7 @@ struct ConversationView: View {
     @State private var stopping = false
     @State private var history = ConversationHistoryWindow()
     @State private var latestRequest = 0
+    @AppStorage(ChatTextSize.storageKey) private var chatTextSize = ChatTextSize.followsSystem
     private var eventIDs: [String] { connection.eventIdentifiers(for: session.id) }
     private var historyStart: Int { history.startIndex(in: eventIDs) }
     private var historyRange: Range<Int> { history.range(in: eventIDs) }
@@ -128,6 +129,7 @@ struct ConversationView: View {
                     }.font(.callout)
                 }
             }, followingChanged: { history.setFollowing($0, ids: eventIDs) }, latestRequest: latestRequest)
+            .chatTextSize(chatTextSize)
             SessionComposer(connection: connection, session: session)
         }
         .navigationTitle(session.title).navigationBarTitleDisplayMode(.inline)
@@ -143,6 +145,7 @@ struct ConversationView: View {
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
+                    ChatTextSizeControls()
                     Button("Pause", systemImage: "pause") {
                         Task { _ = await connection.control("pause", id: session.id) }
                     }.disabled(connection.isBusy(session.id) || !connection.online || !session.isRunning)
@@ -215,6 +218,9 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("Conversations") {
+                    ChatTextSizePicker()
+                }
                 Section("Siri") {
                     NavigationLink {
                         SiriSettingsPage(connection: connection)

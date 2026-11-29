@@ -61,9 +61,10 @@ public enum PrivateFile {
 
     /// Publishes a complete random token atomically, never replacing an existing token.
     /// Swift's system generator uses the operating system cryptographic random source.
-    public static func createRandomToken(directory: Int32, hexadecimal: Bool = false) throws {
+    public static func createRandomToken(directory: Int32, name: String = "token", hexadecimal: Bool = false) throws {
+        guard !name.isEmpty, !name.contains("/"), !name.hasPrefix(".") else { throw BridgeError.invalid("Invalid private token name.") }
         var attributes = stat()
-        if fstatat(directory, "token", &attributes, AT_SYMLINK_NOFOLLOW) == 0 { return }
+        if fstatat(directory, name, &attributes, AT_SYMLINK_NOFOLLOW) == 0 { return }
         guard errno == ENOENT else { throw BridgeError.invalid("Cannot inspect private token.") }
         var random = SystemRandomNumberGenerator()
         let randomBytes = (0..<32).map { _ in UInt8.random(in: .min ... .max, using: &random) }
@@ -84,7 +85,7 @@ public enum PrivateFile {
             }
         }
         guard fsync(descriptor) == 0 else { throw BridgeError.invalid("Cannot save private token.") }
-        guard linkat(directory, temporary, directory, "token", 0) == 0 || errno == EEXIST else {
+        guard linkat(directory, temporary, directory, name, 0) == 0 || errno == EEXIST else {
             throw BridgeError.invalid("Cannot publish private token.")
         }
         guard fsync(directory) == 0 else { throw BridgeError.invalid("Cannot save private token directory.") }

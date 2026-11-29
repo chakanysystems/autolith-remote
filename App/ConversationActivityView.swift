@@ -63,8 +63,8 @@ struct ConversationEventView: View {
                 Button(thinkingVisible ? "Hide thinking" : "Show thinking") { thinkingVisible.toggle() }
                     .font(.caption).accessibilityLabel(thinkingVisible ? "Hide thinking trace" : "Show thinking trace")
             } else if event.activityKind == nil {
-                if let markdown = presentation?.markdown {
-                    Text(markdown).textSelection(.enabled)
+                if let blocks = presentation?.blocks {
+                    MessageBlocksView(blocks: blocks)
                 } else {
                     Text(verbatim: event.text).textSelection(.enabled)
                 }

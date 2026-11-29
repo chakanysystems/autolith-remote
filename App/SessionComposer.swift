@@ -6,6 +6,7 @@ struct SessionComposer: View {
     @State private var editRevision = 0
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var pickingModel = false
+    @State private var photos: [ComposerPhoto] = []
     private var draft: String { connection.drafts[session.id] ?? "" }
     private var binding: Binding<String> { Binding(get: { draft }, set: { connection.drafts[session.id] = $0 }) }
     private var lisp: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("(") }
@@ -15,7 +16,11 @@ struct SessionComposer: View {
         return Array(connection.completions.filter { $0.name.lowercased().hasPrefix(context.prefix.lowercased()) }
             .sorted { $0.name < $1.name }.prefix(6))
     }
-    private var canSend: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && session.isRunning && connection.online && !connection.isBusy(session.id) }
+    private var hasText: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var canSend: Bool {
+        (hasText || !photos.isEmpty) && !(lisp && !photos.isEmpty)
+            && session.isRunning && connection.online && !connection.isBusy(session.id)
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !matches.isEmpty {
@@ -32,8 +37,12 @@ struct SessionComposer: View {
                     }
                 }.scrollIndicators(.hidden)
             }
+            if !photos.isEmpty {
+                ComposerPhotoStrip(photos: $photos)
+            }
             ComposerGlassGroup {
                 HStack(alignment: .bottom, spacing: 8) {
+                    ComposerPhotoButton(photos: $photos, enabled: !lisp && session.isRunning && connection.online)
                     PromptEditor(text: binding, selection: $selection, lisp: lisp, editRevision: editRevision, send: { send($0) }, complete: { text, caret in
                         guard let context = ComposerContext(text: text, caret: caret.location),
                               let item = connection.completions.filter({ $0.name.lowercased().hasPrefix(context.prefix.lowercased()) })
@@ -101,9 +110,15 @@ struct SessionComposer: View {
             .font(.caption).foregroundStyle(.secondary).buttonStyle(.plain)
             .disabled(!session.isRunning || !connection.online || connection.isBusy(session.id))
             if lisp {
-                Label("Lisp runs in this session on your computer", systemImage: "terminal").font(.caption).foregroundStyle(.secondary)
+                Label(photos.isEmpty ? "Lisp runs in this session on your computer" : "Photos go with a message, not with Lisp",
+                      systemImage: "terminal").font(.caption).foregroundStyle(.secondary)
             }
-        }.padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: 900).frame(maxWidth: .infinity)
+        }.padding(.horizontal, 16).padding(.top, 8)
+            // Extend into the home-indicator area: the 44 pt control row already
+            // centers its labels with room to spare. Keyboard avoidance still applies.
+            .padding(.bottom, 4)
+            .frame(maxWidth: 900).frame(maxWidth: .infinity)
+            .ignoresSafeArea(.container, edges: .bottom)
             .onAppear { selection = NSRange(location: (draft as NSString).length, length: 0) }
             .sheet(isPresented: $pickingModel) { ModelPicker(connection: connection, session: session) }
     }
@@ -124,13 +139,16 @@ struct SessionComposer: View {
     }
     private func send(_ nativeText: String? = nil) {
         let message = nativeText ?? draft
-        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let attached = photos
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attached.isEmpty,
+              !(lisp && !attached.isEmpty),
               session.isRunning, connection.online, !connection.isBusy(session.id) else { return }
         let donate = !lisp && !message.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
         let sequence = connection.events[session.id]?.compactMap { Int($0.id) }.max() ?? 0
         Task {
-            if await connection.control("tell", id: session.id, message: message) {
+            if await connection.control("tell", id: session.id, message: message, photos: attached.map(\.jpeg)) {
                 if draft == message { binding.wrappedValue = ""; selection = NSRange(location: 0, length: 0); editRevision += 1 }
+                photos.removeAll { sent in attached.contains { $0.id == sent.id } }
                 if #available(iOS 27.0, macOS 27.0, *), donate {
                     await SiriInteractionDonation.sent(text: message, session: session, connection: connection, after: sequence)
                 }

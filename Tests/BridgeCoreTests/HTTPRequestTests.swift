@@ -25,4 +25,11 @@ final class HTTPRequestTests: XCTestCase {
         XCTAssertThrowsError(try HTTPRequest.parse(Data("POST /rpc HTTP/1.1\r\nContent-Length: 0\r\n\r\nx".utf8)))
         XCTAssertThrowsError(try HTTPRequest.parse(Data(repeating: 65, count: 8193)))
     }
+    func testBodyLimitFollowsAuthorization() throws {
+        let head = "POST /rpc HTTP/1.1\r\nContent-Length: 1000000\r\nAuthorization: Bearer %@\r\n\r\n"
+        let limit: (String) -> Int = { $0 == "Bearer good" ? 2_000_000 : HTTPRequest.defaultBodyLimit }
+        XCTAssertEqual(try HTTPRequest.parseHeader(Data(String(format: head, "good").utf8), maximumBody: limit)?.contentLength, 1_000_000)
+        XCTAssertThrowsError(try HTTPRequest.parseHeader(Data(String(format: head, "bad").utf8), maximumBody: limit))
+        XCTAssertThrowsError(try HTTPRequest.parseHeader(Data(String(format: head, "good").utf8)))
+    }
 }

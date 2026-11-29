@@ -22,8 +22,7 @@ let token = credential.value
 fputs("Bridge token file: \(tokenPath)\n", stderr)
 func makeManagedBackend() -> ManagedBackend {
     do {
-        return try ManagedBackend(environment: environment,
-                                  tokenDirectory: URL(fileURLWithPath: tokenPath).deletingLastPathComponent())
+        return try ManagedBackend(environment: environment)
     } catch {
         fputs("Cannot configure management RPC companion: \(error.localizedDescription)\n", stderr)
         exit(69)
@@ -64,6 +63,10 @@ let alertService = try AlertPushService(file: URL(fileURLWithPath: tokenPath).de
 }
 
 
+let photoDirectory = URL(fileURLWithPath: tokenPath).deletingLastPathComponent().appendingPathComponent("uploads")
+/// Requests carrying photos may be this large once their token is accepted; others stay small.
+let authenticatedBodyLimit = 12 * 1024 * 1024
+func maximumBody(_ authorization: String) -> Int { authorized(authorization) ? authenticatedBodyLimit : HTTPRequest.defaultBodyLimit }
 func execute(_ body: Data, context: BackendRequestContext = BackendRequestContext()) throws -> Data {
     try context.check()
     let request: ([String: Any]) throws -> [String: Any] = { object in
@@ -73,6 +76,16 @@ func execute(_ body: Data, context: BackendRequestContext = BackendRequestContex
         return result
     }
     if let object = try JSONSerialization.jsonObject(with: body) as? [String: Any] {
+        if object["operation"] as? String == "tell" {
+            // Autolith reads attached photos from local files, which only the bridge names.
+            var forwarded = object
+            forwarded["images"] = nil
+            forwarded["photos"] = nil
+            let files = try PhotoAttachments.store(object["photos"] as? [Any] ?? [], in: photoDirectory)
+            defer { PhotoAttachments.remove(files) }
+            if !files.isEmpty { forwarded["images"] = files.map(\.path) }
+            return try executeAutolith(JSONSerialization.data(withJSONObject: forwarded), context: context)
+        }
         if var result = try messageService.handle(object, request: request, beforeMutation: { try context.check() }) {
             if object["operation"] as? String == "message-send", let id = object["id"] as? String {
                 do {
@@ -186,6 +199,18 @@ final class Client {
         authenticated = true
         return true
     }
+    /// Fail a request body that stalls. An authenticated upload may continue for as long as
+    /// each 15 s window brings more bytes; any other body must arrive within 15 s.
+    func armBodyTimeout(cycle: UUID, received: Int) {
+        queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, self.cycle == cycle, !self.finished, !self.dispatched else { return }
+            if self.authenticated, self.data.count > received {
+                self.armBodyTimeout(cycle: cycle, received: self.data.count)
+                return
+            }
+            self.fail(408, "Request body timed out")
+        }
+    }
     func receive() {
         guard !readPending else { return }
         readPending = true
@@ -197,17 +222,13 @@ final class Client {
     func consume(_ bytes: Data?, ended: Bool, error: Error?) {
             inputEnded = inputEnded || ended
             if let bytes { data.append(bytes) }
-            guard data.count <= 280_000 else { context.cancel(); connection.cancel(); return }
+            guard data.count <= authenticatedBodyLimit + 16_384 else { context.cancel(); connection.cancel(); return }
             if error != nil { context.cancel(); connection.cancel(); return }
             // One bounded next request may arrive while the response write completes.
             guard !dispatched, !finished else { return }
             if !data.isEmpty, !bodyStarted {
                 bodyStarted = true
-                let cycle = self.cycle
-                queue.asyncAfter(deadline: .now() + 15) { [weak self] in
-                    guard let self, self.cycle == cycle, !self.finished, !self.dispatched else { return }
-                    self.fail(408, "Request body timed out")
-                }
+                armBodyTimeout(cycle: self.cycle, received: 0)
             }
             do {
                 if self.data.starts(with: Data("GET ".utf8)) {
@@ -230,10 +251,10 @@ final class Client {
                 } else if self.data.count < 4 && !ended && error == nil {
                     self.receive()
                 } else {
-                    if let header = try HTTPRequest.parseHeader(self.data) {
+                    if let header = try HTTPRequest.parseHeader(self.data, maximumBody: maximumBody) {
                         guard self.authenticate(header.authorization) else { return }
                     }
-                    if let request = try HTTPRequest.parse(self.data) {
+                    if let request = try HTTPRequest.parse(self.data, maximumBody: maximumBody) {
                         guard slots.wait(timeout: .now()) == .success else { self.fail(503, "Companion is busy"); return }
                         self.dispatched = true
                         self.keepAlive = request.keepAlive
@@ -268,16 +289,15 @@ final class Client {
         }
     }
 }
-// Serialize launch, shutdown, and child-exit checks. Child signal dispositions
-// are reset by BackendChild before exec.
-let lifecycle = DispatchQueue(label: "autolith.gateway.lifecycle")
+// Serialize startup and shutdown. The bridge never stops the world server.
+let lifecycle = DispatchQueue(label: "autolith.bridge.lifecycle")
 let startupContext = BackendRequestContext(deadline: .now() + 30)
 let shutdownSignals = [SIGTERM, SIGINT, SIGHUP].map { number -> DispatchSourceSignal in
     signal(number, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
     source.setEventHandler {
         startupContext.cancel()
-        lifecycle.async { managedBackend.stop(); exit(0) }
+        lifecycle.async { exit(0) }
     }
     source.resume()
     return source
@@ -287,16 +307,6 @@ catch {
     fputs("Cannot start management RPC companion: \(error.localizedDescription)\n", stderr)
     exit(69)
 }
-let gatewayMonitor = DispatchSource.makeTimerSource(queue: lifecycle)
-gatewayMonitor.schedule(deadline: .now() + 1, repeating: 1)
-gatewayMonitor.setEventHandler {
-    if !managedBackend.isRunning {
-        fputs("The managed Autolith backend exited. Restart the bridge.\n", stderr)
-        managedBackend.stop()
-        exit(69)
-    }
-}
-gatewayMonitor.resume()
 var admission = ConnectionAdmission()
 var clients: [UUID: Client] = [:]
 do {
@@ -316,7 +326,6 @@ try listener.start(port: port) { connection in
     client.armDeadlines()
 }
 } catch {
-    lifecycle.sync { managedBackend.stop() }
     fputs("Cannot start companion listener: \(error.localizedDescription)\n", stderr)
     exit(69)
 }
